@@ -95,7 +95,9 @@ flowchart TD
 | **복구 단위** | 재수집 가능/불가 데이터 혼재 | **Neon = 재수집 불가(운영·수기) / 버킷 = 재수집 가능(모든 금융 데이터)** |
 
 > [!IMPORTANT]
-> **수기 보정 원칙 (`user_xxx`)**: `v3/ref/mst_*.parquet`은 100% 자동 파생물로 유지하고 직접 수정하지 않습니다. 특정 종목·만기·ETF에 사람의 수동 보정이 필요하면 Neon(`public`)에 `user_xxx` 테이블을 만들어 관리하고, DuckDB 마스터 생성 SQL에서 `COALESCE(user_xxx.col, auto.col)`로 합칩니다.
+> **수기 보정 원칙 (`user_xxx`)**: `v3/snapshot/mst_*.parquet`은 100% 자동 파생물·버킷 정본으로 유지하고 직접 수정하지 않습니다. 특정 종목·만기·ETF·코드에 사람의 수동 보정이 필요하면 Neon(`public`)에 `user_xxx` 테이블을 만들어 관리하고, DuckDB 마스터 생성 SQL에서 `COALESCE(user_xxx.col, auto.col)`로 합칩니다.
+>
+> **네이밍 일관성 정비 계획 (Neon `user_*` 통일)**: 현재 v2 호환을 위해 Neon에 `mst_code`, `krx_index_mst`, `mst_index`, `meta_fuopt_info` 이름으로 남아 있는 수기 테이블도 향후 일관성 있게 `user_*` 접두사(예: `user_code`, `user_krx_index`, `user_index`, `user_fuopt_info`)로 리네이밍하고, 버킷 `v3/snapshot/`에 정본 스냅샷(`mst_code.parquet` 등)을 생성·발행하도록 정리합니다.
 
 ### 2-3. 하루치 전체 배치의 Neon Scale-to-Zero & 벌크 동기화 규칙
 3분 작업(`3m_call`, `3m_put`)만 예외로 두지 않고, **일별 배치(`daily_*`)와 장중 배치(`3m`·`5m`·`1h`)를 포함한 하루치 전체**에 동일한 일괄 처리 패턴을 적용합니다.
@@ -264,4 +266,7 @@ con = duckdb.connect(":memory:", config={
 2. **Phase 1 — 멀티 S3 레지스트리 + Python 정제 → OCI Parquet 파일럿**: `app/object_storage.py`를 멀티 타깃(`oci` 기본 + `r2` 추가 가능)으로 일반화, `dynamic.py` 모듈 분해(`transport`/`parsers`/`cleanse`/`sink`), 대용량 소스 1~2개(`kis_futopt_chart`, `ace_etf_pdf`) Parquet 직적재 전환 및 기존 데이터 대조 검증.
 3. **Phase 2 — DuckDB 고정 러너 + 금융 마스터 Parquet화 + DBeaver 분석 전환**: A1 2GB 안전 설정 내장 고정 러너 + `etl_job` + 금융 마스터(`ref/*.parquet`) DuckDB 갱신 파이프라인 + `duckdb_views.sql` 배포.
 4. **Phase 3 — Neon DB 이관 & Oracle 완전 퇴역**: Neon `public` 단일 스키마 최소 테이블 구축(`api_mst` 단일 `spec_json`, `*_hist`, `api_job`, `etl_job`, `job_log`, `user_*`), **하루치 전체 배치 로컬 스냅샷 캐시 + 야간 1회 벌크 로깅** 적용, `psycopg` 전환 후 Oracle 의존성·결과 ORM 43개 완전 제거.
-5. **Phase 4 (웹 UI 필요 시) — Cloudflare R2 버킷 추가 + Web UI + 원격 설정 동기화**: `S3_R2_*` 설정 추가만으로 `mart/`·최근 `curated/`를 R2에 병행 업로드(`targets: ["oci", "r2"]`)하고, FastAPI DuckDB API + Cloudflare Pages 연결. FastAPI를 배치 VM 외부(예: FastAPI Cloud)에 별도 배포할 경우, `POST /jobs/sync-config`가 스냅샷을 OCI 비공개 버킷(`v3/meta/config_snapshot.json`)에도 발행하고 배치 VM이 ETag 비교로 자동 갱신하는 하이브리드 동기화를 추가한다.
+5. **Phase 4 (웹 UI 필요 시) — Cloudflare R2 버킷 추가 + Web UI + 원격 설정 동기화 + Neon 수기 테이블 `user_*` 네이밍 통일**:
+   - `S3_R2_*` 설정 추가만으로 `mart/`·최근 `curated/`를 R2에 병행 업로드(`targets: ["oci", "r2"]`)하고, FastAPI DuckDB API + Cloudflare Pages 연결.
+   - FastAPI를 배치 VM 외부(예: FastAPI Cloud)에 별도 배포할 경우, `POST /jobs/sync-config`가 스냅샷을 OCI 비공개 버킷(`v3/meta/config_snapshot.json`)에도 발행하고 배치 VM이 ETag 비교로 자동 갱신하는 하이브리드 동기화 추가.
+   - Neon 내 수기 테이블(`mst_code`, `krx_index_mst`, `mst_index`, `meta_fuopt_info`)을 모두 `user_*` 네이밍으로 통일하고, 소비용 정본(`mst_code.parquet` 등)은 OCI 버킷 `v3/snapshot/` + `duckdb_view`로 일원화.
