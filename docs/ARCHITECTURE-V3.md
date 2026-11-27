@@ -251,6 +251,7 @@ con = duckdb.connect(":memory:", config={
 | 화면 / 조회 유형 | 데이터 원천 | 응답 목표 & 핵심 장치 |
 |---|---|---|
 | 관리 · 설정 · 로그 · 수기 테이블 | **Neon DB** | ~50–100ms (FastAPI CRUD + Pooled 연결) |
+| 외부 FastAPI → 배치 VM 설정 즉시 반영 | **OCI 비공개 버킷 (`v3/meta/config_snapshot.json`) + VM ETag 동기화** | 외부 FastAPI `POST /jobs/sync-config`가 Neon에서 Pull해 비공개 버킷에 스냅샷 업로드(실제 키는 `.env`, 스냅샷엔 `${VAR}`만 포함). 배치 VM은 평시 로컬 캐시(API 0회)를 쓰되 사이클/주기마다 ETag 변경 시에만 내려받아 SSH 접속 없이 즉시 반영 |
 | 장중 실시간(3분/5분) 스냅샷 | **Hot 로컬 캐시/단일 `today.parquet`** (Neon CU-hours 보호 + Small File 회피) | ~20–50ms |
 | 대시보드 목록 · 과거 차트 · ETF PDF | **FastAPI (DuckDB + 동시 쿼리 세마포어 `max=2` + TTL 캐시)** → **Cloudflare R2** (`mart/` · 정렬된 `curated/`) | 첫 조회 0.3~1s / 캐시 히트 5ms *(브라우저 DuckDB-Wasm 대신 서버 API 권장)* |
 | 정적 프론트엔드 호스팅 | **Cloudflare Pages** (무료) | 전 세계 CDN, 비용 \$0 |
@@ -263,4 +264,4 @@ con = duckdb.connect(":memory:", config={
 2. **Phase 1 — 멀티 S3 레지스트리 + Python 정제 → OCI Parquet 파일럿**: `app/object_storage.py`를 멀티 타깃(`oci` 기본 + `r2` 추가 가능)으로 일반화, `dynamic.py` 모듈 분해(`transport`/`parsers`/`cleanse`/`sink`), 대용량 소스 1~2개(`kis_futopt_chart`, `ace_etf_pdf`) Parquet 직적재 전환 및 기존 데이터 대조 검증.
 3. **Phase 2 — DuckDB 고정 러너 + 금융 마스터 Parquet화 + DBeaver 분석 전환**: A1 2GB 안전 설정 내장 고정 러너 + `etl_job` + 금융 마스터(`ref/*.parquet`) DuckDB 갱신 파이프라인 + `duckdb_views.sql` 배포.
 4. **Phase 3 — Neon DB 이관 & Oracle 완전 퇴역**: Neon `public` 단일 스키마 최소 테이블 구축(`api_mst` 단일 `spec_json`, `*_hist`, `api_job`, `etl_job`, `job_log`, `user_*`), **하루치 전체 배치 로컬 스냅샷 캐시 + 야간 1회 벌크 로깅** 적용, `psycopg` 전환 후 Oracle 의존성·결과 ORM 43개 완전 제거.
-5. **Phase 4 (웹 UI 필요 시) — Cloudflare R2 버킷 추가 + Web UI**: `S3_R2_*` 설정 추가만으로 `mart/`·최근 `curated/`를 R2에 병행 업로드(`targets: ["oci", "r2"]`)하고, FastAPI DuckDB API + Cloudflare Pages 연결.
+5. **Phase 4 (웹 UI 필요 시) — Cloudflare R2 버킷 추가 + Web UI + 원격 설정 동기화**: `S3_R2_*` 설정 추가만으로 `mart/`·최근 `curated/`를 R2에 병행 업로드(`targets: ["oci", "r2"]`)하고, FastAPI DuckDB API + Cloudflare Pages 연결. FastAPI를 배치 VM 외부(예: FastAPI Cloud)에 별도 배포할 경우, `POST /jobs/sync-config`가 스냅샷을 OCI 비공개 버킷(`v3/meta/config_snapshot.json`)에도 발행하고 배치 VM이 ETag 비교로 자동 갱신하는 하이브리드 동기화를 추가한다.
