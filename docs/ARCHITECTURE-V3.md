@@ -271,3 +271,4 @@ con = duckdb.connect(":memory:", config={
    - FastAPI를 배치 VM 외부(예: FastAPI Cloud)에 별도 배포할 경우, `POST /jobs/sync-config`가 스냅샷을 OCI 비공개 버킷(`v3/meta/config_snapshot.json`)에도 발행하고 배치 VM이 ETag 비교로 자동 갱신하는 하이브리드 동기화 추가.
    - Neon 내 수기 테이블(`mst_code`, `krx_index_mst`, `mst_index`, `meta_fuopt_info`)을 모두 `user_*` 네이밍으로 통일하고, 소비용 정본(`mst_code.parquet` 등)은 OCI 버킷 `v3/snapshot/` + `duckdb_view`로 일원화.
    - `app/core/neon_sync.py`의 하드코딩 `_MANUAL_USER_TABLES` 목록을 제거하고 `information_schema.tables`에서 `public.user_%` 테이블을 자동 탐색해 미러링하도록 전환(새 `user_xxx` 테이블 추가 시 Python 수정 0).
+   - **버킷 자동 스캔 기반 DuckDB `VIEW` 자동 생성 (`sync-views` CLI)**: Python이 OCI 버킷의 `v3/snapshot/`·`v3/daily/`·`v3/monthly/` 폴더와 Parquet 헤더 메타데이터를 동적으로 스캔해 Neon `duckdb_view` 테이블 자동 `UPSERT` 및 DBeaver용 `scripts/sql/02_duckdb_views.sql` 자동 생성(`monthly` + 최근 `daily` 통합 조회 뷰 포함).
