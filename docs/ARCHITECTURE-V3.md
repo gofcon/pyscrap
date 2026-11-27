@@ -272,3 +272,7 @@ con = duckdb.connect(":memory:", config={
    - Neon 내 수기 테이블(`mst_code`, `krx_index_mst`, `mst_index`, `meta_fuopt_info`)을 모두 `user_*` 네이밍으로 통일하고, 소비용 정본(`mst_code.parquet` 등)은 OCI 버킷 `v3/snapshot/` + `duckdb_view`로 일원화.
    - `app/core/neon_sync.py`의 하드코딩 `_MANUAL_USER_TABLES` 목록을 제거하고 `information_schema.tables`에서 `public.user_%` 테이블을 자동 탐색해 미러링하도록 전환(새 `user_xxx` 테이블 추가 시 Python 수정 0).
    - **버킷 자동 스캔 기반 DuckDB `VIEW` 자동 생성 (`sync-views` CLI)**: Python이 OCI 버킷의 `v3/snapshot/`·`v3/daily/`·`v3/monthly/` 폴더와 Parquet 헤더 메타데이터를 동적으로 스캔해 Neon `duckdb_view` 테이블 자동 `UPSERT` 및 DBeaver용 `scripts/sql/02_duckdb_views.sql` 자동 생성(`monthly` + 최근 `daily` 통합 조회 뷰 포함).
+   - **`spec_json` 스키마·보안·검증 고도화 (`schema_version = 2` 검토)**:
+     - **보안 우선**: `KIS_TOKEN_REFRESH` / `KIS_TOKEN_REFRESH_A2`의 OAuth `access_token`이 버킷 Parquet에 평문 적재되지 않도록 `cleanse.drop_columns` 적용 또는 `sink_type='SESSION'`에 `persist_env` 토큰 발급 통합.
+     - **중복/미사용 정리**: 엔진 미사용 `sink.mode` 제거 또는 실제 동작 연결, `sink_type` ↔ `extract.response_type` ↔ `sink.layer`·`sink.prefix` 중복 축소, `sink.is_repeated` ↔ `api_job.save_mode` 역할 명확화 및 `ext` v2 이관 잔재 정리.
+     - **누락 보완**: `ApiSpec` 교차 `@model_validator`(`payload_type`/`payload_*`, `html_block` `parse.blocks` 등 저장 시점 사전 검증), `extra_selectors`별 개별 정제/계약 옵션, HTML/XML용 `extract.encoding`, OAuth 토큰 만료 시 `session.login` 자동 1회 재발급, `pacing.max_retries`, `BROWSER` `xhr` `merge_fields` 적용.
