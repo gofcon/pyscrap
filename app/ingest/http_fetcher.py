@@ -121,6 +121,40 @@ def interval_for_host(
     return interval
 
 
+def cooldown_for_host(
+    host: str,
+    host_policies: dict[str, dict[str, Any]] | None = None,
+    default_cooldown: float | None = None,
+) -> float:
+    """Resolve refusal cooldown window (seconds) for ``host`` by longest suffix match."""
+    fallback = float(
+        default_cooldown
+        if default_cooldown is not None
+        else os.environ.get("BLOCK_COOLDOWN_SEC", "600")
+    )
+    if host_policies and host:
+        for suffix, policy in sorted(host_policies.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if host == suffix or host.endswith("." + suffix):
+                raw = policy.get("cooldown_sec")
+                if raw is not None:
+                    return max(0.0, float(raw))
+                break
+    return max(0.0, fallback)
+
+
+def host_for_api_spec(spec: ApiSpec) -> str:
+    """Best-effort target host extraction from ``spec.engine.request.url``."""
+    raw_url = spec.engine.request.url or ""
+    try:
+        resolved = resolve_secret_placeholders(raw_url)
+    except Exception:
+        resolved = raw_url
+    try:
+        return httpx.URL(resolved).host or ""
+    except Exception:
+        return ""
+
+
 def pace_host(
     url: str,
     host_policies: dict[str, dict[str, Any]] | None = None,

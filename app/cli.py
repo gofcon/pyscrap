@@ -175,11 +175,14 @@ def main(argv: list[str] | None = None) -> int:
             args.date_to,
             include_weekends=args.include_weekends,
         )
+        had_failure = False
         for day in dates:
             results = execute_schedule_cycle(snap, args.schedule_tag, target_date=day)
             for r in results:
                 print(json.dumps({"target_date": day, **r}, ensure_ascii=False))
-        return 0
+                if r.get("status") in ("FAILED", "BLOCKED") or r.get("partitions_failed", 0) > 0:
+                    had_failure = True
+        return 1 if had_failure else 0
 
     if args.cmd == "flush-log":
         day = args.target_date or now_kst().strftime("%Y%m%d")

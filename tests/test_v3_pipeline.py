@@ -1180,6 +1180,232 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
                 )
             self.assertEqual(res.row_count, 1)
 
+    def test_cycle_isolation_fail_streak_and_host_cooldown_retry(self):
+        from app.errors import SourceRefused, SourceUnavailable
+        from app.ingest.http_fetcher import cooldown_for_host
+        from app.pipeline.duckdb_runner import DuckDBJobResult
+        from app.pipeline.executor import execute_schedule_cycle
+        from app.storage.parquet_sink import ParquetWriteResult
+
+        # 1) cooldown_for_host longest-suffix matching + env fallback
+        policies = {
+            "krx.co.kr": {"min_interval_sec": 0.3, "cooldown_sec": 300},
+            "data.krx.co.kr": {"min_interval_sec": 1.0, "cooldown_sec": 420},
+        }
+        self.assertEqual(cooldown_for_host("data.krx.co.kr", policies), 420.0)
+        self.assertEqual(cooldown_for_host("isin.krx.co.kr", policies), 300.0)
+        self.assertEqual(cooldown_for_host("other.example.com", policies, default_cooldown=180), 180.0)
+
+        # 2) Full cycle with:
+        #    - ETL_BAD (order 50): fails, must NOT stop later jobs
+        #    - KRX_JOB1 (order 100, host data.krx.co.kr): hits SourceRefused on pass 1,
+        #      succeeds after cooldown + re-login on pass 2 (attempt_no=2)
+        #    - KRX_JOB2 (order 110, same host): deferred until after cooldown, succeeds on pass 2
+        #    - DEAD_API_JOB (order 120, host dead.example.com): 4 partitions, trips FailStreak(limit=2)
+        #    - GOOD_API_JOB (order 130, host good.example.com): runs immediately without waiting for KRX cooldown
+        #    - ETL_GOOD (order 200): runs after API jobs
+        snap = DailyConfigSnapshot(
+            generated_at="2026-12-02T00:00:00+09:00",
+            host_policies={"data.krx.co.kr": {"min_interval_sec": 0.0, "cooldown_sec": 120}},
+            apis={
+                "KRX_LOGIN": {
+                    "api_id": "KRX_LOGIN",
+                    "protocol": "HTTP",
+                    "sink_type": "SESSION",
+                    "spec_json": {"engine": {"request": {"url": "https://data.krx.co.kr/login"}}},
+                },
+                "KRX_A": {
+                    "api_id": "KRX_A",
+                    "protocol": "HTTP",
+                    "spec_json": {
+                        "engine": {
+                            "request": {"url": "https://data.krx.co.kr/a?id=:ID"},
+                            "session": {"login": "KRX_LOGIN"},
+                            "sink": {"target_name": "krx_a", "job_key_params": ["ID"]},
+                        }
+                    },
+                },
+                "KRX_B": {
+                    "api_id": "KRX_B",
+                    "protocol": "HTTP",
+                    "spec_json": {
+                        "engine": {
+                            "request": {"url": "https://data.krx.co.kr/b"},
+                            "session": {"login": "KRX_LOGIN"},
+                            "sink": {"target_name": "krx_b"},
+                        }
+                    },
+                },
+                "DEAD_API": {
+                    "api_id": "DEAD_API",
+                    "protocol": "HTTP",
+                    "spec_json": {
+                        "engine": {
+                            "request": {"url": "https://dead.example.com/item?id=:ID"},
+                            "sink": {"target_name": "dead_tbl", "job_key_params": ["ID"]},
+                        }
+                    },
+                },
+                "GOOD_API": {
+                    "api_id": "GOOD_API",
+                    "protocol": "HTTP",
+                    "spec_json": {
+                        "engine": {
+                            "request": {"url": "https://good.example.com/ok"},
+                            "sink": {"target_name": "good_tbl"},
+                        }
+                    },
+                },
+            },
+            api_jobs={
+                "KRX_JOB1": {
+                    "job_id": "KRX_JOB1",
+                    "api_id": "KRX_A",
+                    "schedule_tag": "daily_batch2",
+                    "run_order": 100,
+                    "is_active": True,
+                    "save_mode": "overwrite",
+                    "params_json": {"ID": {"parquet": "SELECT v FROM (VALUES ('P1'), ('P2')) t(v)"}},
+                },
+                "KRX_JOB2": {
+                    "job_id": "KRX_JOB2",
+                    "api_id": "KRX_B",
+                    "schedule_tag": "daily_batch2",
+                    "run_order": 110,
+                    "is_active": True,
+                    "save_mode": "overwrite",
+                    "params_json": {},
+                },
+                "DEAD_API_JOB": {
+                    "job_id": "DEAD_API_JOB",
+                    "api_id": "DEAD_API",
+                    "schedule_tag": "daily_batch2",
+                    "run_order": 120,
+                    "is_active": True,
+                    "save_mode": "overwrite",
+                    "params_json": {"ID": {"parquet": "SELECT v FROM (VALUES ('D1'), ('D2'), ('D3'), ('D4')) t(v)"}},
+                },
+                "GOOD_API_JOB": {
+                    "job_id": "GOOD_API_JOB",
+                    "api_id": "GOOD_API",
+                    "schedule_tag": "daily_batch2",
+                    "run_order": 130,
+                    "is_active": True,
+                    "save_mode": "overwrite",
+                    "params_json": {},
+                },
+            },
+            etl_jobs={
+                "ETL_BAD": {
+                    "job_id": "ETL_BAD",
+                    "schedule_tag": "daily_batch2",
+                    "run_order": 50,
+                    "is_active": True,
+                    "output_layer": "snapshot",
+                    "target_name": "etl_bad",
+                    "targets": ["oci"],
+                    "sql_text": "SELECT 1",
+                },
+                "ETL_GOOD": {
+                    "job_id": "ETL_GOOD",
+                    "schedule_tag": "daily_batch2",
+                    "run_order": 200,
+                    "is_active": True,
+                    "output_layer": "snapshot",
+                    "target_name": "etl_good",
+                    "targets": ["oci"],
+                    "sql_text": "SELECT 1",
+                },
+            },
+        )
+
+        call_order: list[str] = []
+        krx_p2_calls = {"n": 0}
+        slept: list[float] = []
+
+        def _fake_collect(api_id, spec, params, **kw):
+            call_order.append(f"{api_id}:{params.get('ID', '')}")
+            if api_id == "KRX_A":
+                if params["ID"] == "P1":
+                    return [{"v": "p1"}]
+                krx_p2_calls["n"] += 1
+                if krx_p2_calls["n"] == 1:
+                    raise SourceRefused("blocked", host="data.krx.co.kr")
+                return [{"v": "p2"}]
+            if api_id == "KRX_B":
+                return [{"v": "b"}]
+            if api_id == "DEAD_API":
+                raise SourceUnavailable("timeout")
+            return [{"v": "good"}]
+
+        def _fake_duckdb(spec, **kw):
+            call_order.append(f"ETL:{spec.job_id}")
+            if spec.job_id == "ETL_BAD":
+                raise RuntimeError("boom")
+            return DuckDBJobResult(spec.job_id, f"v3/snapshot/{spec.target_name}.parquet", 1, 10, {"oci": "s3://b/x"})
+
+        fake_pub = ParquetWriteResult("v3/raw_clean/x/dt=20261202/x.parquet", 1, 10, {"oci": "s3://b/x"})
+        with tempfile.TemporaryDirectory() as td:
+            ledger = LocalRunLedger("20261202", base_dir=Path(td))
+            with mock.patch("app.pipeline.executor.bucket_name", return_value="bkt"), \
+                 mock.patch("app.pipeline.duckdb_runner.is_tmpfs_path", return_value=False), \
+                 mock.patch("app.pipeline.executor.register_s3_secrets", return_value=[]), \
+                 mock.patch("app.pipeline.executor.collect_http_records", side_effect=_fake_collect), \
+                 mock.patch("app.pipeline.executor.publish_parquet_batch", return_value=fake_pub) as pub_mock, \
+                 mock.patch("app.pipeline.executor.run_duckdb_job", side_effect=_fake_duckdb), \
+                 mock.patch("app.pipeline.executor.run_http_session_login") as relogin_mock:
+                results = execute_schedule_cycle(
+                    snap,
+                    "daily_batch2",
+                    target_date="20261202",
+                    ledger=ledger,
+                    fail_streak_limit=2,
+                    sleep_fn=slept.append,
+                )
+
+            # GOOD_API and ETL_GOOD ran BEFORE deferred KRX pass (cooldown triggered once ~120s)
+            self.assertLess(call_order.index("GOOD_API:"), call_order.index("KRX_B:"))
+            self.assertLess(call_order.index("ETL:ETL_GOOD"), call_order.index("KRX_B:"))
+            self.assertEqual(len(slept), 1)
+            self.assertGreater(slept[0], 0.0)
+            self.assertLessEqual(slept[0], 120.0)
+            relogin_mock.assert_called_once()
+
+            # KRX_A:P1 succeeded on pass 1 and was NOT re-fetched on pass 2 (only P2 ran on pass 2!)
+            self.assertEqual(call_order.count("KRX_A:P1"), 1)
+            self.assertEqual(call_order.count("KRX_A:P2"), 2)
+
+            # DEAD_API only attempted 2 partitions (limit=2), skipping D3 and D4
+            self.assertEqual(sum(1 for c in call_order if c.startswith("DEAD_API:")), 2)
+            by_id = {r["job_id"]: r for r in results}
+            self.assertEqual(by_id["ETL_BAD"]["status"], "FAILED")
+            self.assertEqual(by_id["ETL_GOOD"]["rows"], 1)
+            self.assertEqual(by_id["GOOD_API_JOB"]["rows"], 1)
+            self.assertEqual(by_id["DEAD_API_JOB"]["partitions_failed"], 2)
+            self.assertEqual(by_id["DEAD_API_JOB"]["breaker_skipped"], 2)
+            self.assertEqual(by_id["KRX_JOB1"]["partitions_succeeded"], 1)  # P2 on retry
+            self.assertEqual(by_id["KRX_JOB1"]["partitions_skipped"], 1)    # P1 already done
+            self.assertEqual(by_id["KRX_JOB2"]["rows"], 1)
+
+            # Partial flush + resume pass must NOT overwrite using identical batch_name
+            krx_a_batch_names = [
+                call.kwargs["batch_name"]
+                for call in pub_mock.call_args_list
+                if call.kwargs["target_name"] == "krx_a"
+            ]
+            self.assertEqual(len(krx_a_batch_names), 2)
+            self.assertTrue(all(name.startswith("krx_job1_") for name in krx_a_batch_names))
+
+            # Verify ledger recorded BreakerSkipped and attempt_no=2 for retried KRX partition
+            entries = ledger.read_all()
+            self.assertEqual(
+                sum(1 for e in entries if e.job_id == "DEAD_API_JOB" and e.error_code == "BreakerSkipped"),
+                2,
+            )
+            self.assertTrue(
+                any(e.job_id == "KRX_JOB1" and e.partition_key == "P2" and e.attempt_no == 2 and e.status == "SUCCESS" for e in entries)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

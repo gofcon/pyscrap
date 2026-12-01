@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import calendar
 import itertools
+import os
 import re
 import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
-from app.errors import ConfigError, SessionExpired, SourceRefused, classify
+from app.errors import ConfigError, ScrapeError, SessionExpired, SourceRefused, classify
 from app.storage.object_storage import bucket_name
 from app.core.batch_cache import DailyConfigSnapshot, LocalRunLedger, RunLedgerEntry
 from app.storage.binary_sink import publish_binary_payload
@@ -32,7 +33,9 @@ from app.pipeline.duckdb_runner import (
 from app.ingest.http_fetcher import (
     collect_http_bundle,
     collect_http_records,
+    cooldown_for_host,
     fetch_http_binary,
+    host_for_api_spec,
     http_state_key,
     run_http_session_login,
 )
@@ -42,6 +45,32 @@ from app.core.spec import ApiSpec, EtlJobSpec, ScrapeJobSpec
 
 KST = timezone(timedelta(hours=9))
 _CYCLE_RE = re.compile(r"^(\d+)([mhdw])(?:_\w+)?$")
+
+
+class _FailStreak:
+    """Tracks consecutive retiring failures per ``api_id`` (ported from v2).
+
+    Only counts errors with ``err.counts_toward_retire == True`` (e.g.
+    ``SourceUnavailable``, ``SourceChanged``) so config mistakes or host
+    refusals do not falsely retire healthy jobs. Any success resets the
+    counter to 0. ``limit <= 0`` disables the breaker.
+    """
+
+    def __init__(self, limit: int | None = None):
+        raw = limit if limit is not None else int(os.environ.get("FAIL_STREAK_LIMIT", "5"))
+        self.limit = max(0, int(raw))
+        self._streak: dict[str, int] = {}
+
+    def is_tripped(self, api_id: str) -> bool:
+        return self.limit > 0 and self._streak.get(api_id, 0) >= self.limit
+
+    def record(self, api_id: str, err: ScrapeError | None) -> None:
+        if err is None:
+            self._streak[api_id] = 0
+            return
+        if not err.counts_toward_retire:
+            return
+        self._streak[api_id] = self._streak.get(api_id, 0) + 1
 
 
 def now_kst() -> datetime:
@@ -406,14 +435,17 @@ def execute_api_job(
     limit: int | None = None,
     ledger: LocalRunLedger | None = None,
     skip_unconfigured_targets: bool = True,
+    fail_streak: _FailStreak | None = None,
+    attempt_no: int = 1,
 ) -> dict[str, Any]:
-    """Execute one ``api_job`` (HTTP scrape -> Parquet -> S3) from the daily snapshot."""
+    """Execute one ``api_job`` (HTTP/Browser scrape -> Parquet -> S3) from the daily snapshot."""
     job_row = snapshot.api_jobs.get(job_id)
     if job_row is None:
         raise ConfigError(f"No api_job row for {job_id!r} in local snapshot")
 
     day = target_date or now_kst().strftime("%Y%m%d")
     run_ledger = ledger or LocalRunLedger(day)
+    streak = fail_streak if fail_streak is not None else _FailStreak()
 
     api_id = job_row["api_id"]
     api_row = snapshot.apis.get(api_id)
@@ -438,6 +470,7 @@ def execute_api_job(
                 status="SUCCESS",
                 record_count=0,
                 duration_ms=int((time.monotonic() - started) * 1000),
+                attempt_no=attempt_no,
             ))
             return {
                 "job_id": job_id,
@@ -462,6 +495,7 @@ def execute_api_job(
                 error_code=type(err).__name__,
                 error_message=str(err)[:4000],
                 duration_ms=int((time.monotonic() - started) * 1000),
+                attempt_no=attempt_no,
             ))
             raise
 
@@ -473,11 +507,28 @@ def execute_api_job(
         "save_mode": job_row.get("save_mode") or "overwrite",
     })
     ref_day = datetime.strptime(day, "%Y%m%d").date()
-    param_sets = expand_scrape_params(
-        scrape_spec.params,
-        ref_date=ref_day,
-        duckdb_views=snapshot.duckdb_views,
-    )
+    started_expand = time.monotonic()
+    try:
+        param_sets = expand_scrape_params(
+            scrape_spec.params,
+            ref_date=ref_day,
+            duckdb_views=snapshot.duckdb_views,
+        )
+    except Exception as exc:
+        err = classify(exc)
+        run_ledger.append(RunLedgerEntry(
+            job_type="API",
+            job_id=job_id,
+            api_id=api_id,
+            partition_key="PARAMS",
+            target_date=day,
+            status=err.log_status,
+            error_code=type(err).__name__,
+            error_message=str(err)[:4000],
+            duration_ms=int((time.monotonic() - started_expand) * 1000),
+            attempt_no=attempt_no,
+        ))
+        raise
     if limit is not None:
         param_sets = param_sets[:limit]
 
@@ -487,13 +538,28 @@ def execute_api_job(
     pending_success: list[RunLedgerEntry] = []
     persisted_tokens: list[str] = []
     binary_uris: dict[str, str] = {}
-    succeeded = failed = skipped = 0
+    succeeded = failed = skipped = breaker_skipped = 0
     persist_map = api_spec.engine.extract.persist_env or {}
+    refused_exc: SourceRefused | None = None
 
     for params in param_sets:
         pkey = _partition_key(api_spec, params)
         if not api_spec.engine.sink.is_repeated and (pkey, day) in already_done:
             skipped += 1
+            continue
+        if streak.is_tripped(api_id):
+            breaker_skipped += 1
+            run_ledger.append(RunLedgerEntry(
+                job_type="API",
+                job_id=job_id,
+                api_id=api_id,
+                partition_key=pkey,
+                target_date=day,
+                status="SKIPPED",
+                error_code="BreakerSkipped",
+                error_message=f"{api_id}: {streak.limit} consecutive failures this cycle",
+                attempt_no=attempt_no,
+            ))
             continue
         started = time.monotonic()
         try:
@@ -527,6 +593,7 @@ def execute_api_job(
                     rec.update(meta)
                 binary_uris = last_bin_uris
                 succeeded += 1
+                streak.record(api_id, None)
                 run_ledger.append(RunLedgerEntry(
                     job_type="API",
                     job_id=job_id,
@@ -536,6 +603,7 @@ def execute_api_job(
                     status="SUCCESS",
                     record_count=len(bin_records),
                     duration_ms=duration_ms,
+                    attempt_no=attempt_no,
                     output_uris=last_bin_uris,
                 ))
                 bundled_rows.extend(bin_records)
@@ -574,6 +642,7 @@ def execute_api_job(
                     status="EMPTY",
                     record_count=0,
                     duration_ms=duration_ms,
+                    attempt_no=attempt_no,
                 ))
                 continue
 
@@ -583,6 +652,7 @@ def execute_api_job(
                     e_cleaned = apply_cleanse(e_rows, api_spec.engine.cleanse, key_params=key_params, meta=meta)
                     extra_bundled.setdefault(extra_target, []).extend(e_cleaned)
             succeeded += 1
+            streak.record(api_id, None)
             pending_success.append(RunLedgerEntry(
                 job_type="API",
                 job_id=job_id,
@@ -592,6 +662,7 @@ def execute_api_job(
                 status="SUCCESS",
                 record_count=len(cleaned),
                 duration_ms=duration_ms,
+                attempt_no=attempt_no,
             ))
         except SourceRefused as exc:
             run_ledger.append(RunLedgerEntry(
@@ -604,11 +675,14 @@ def execute_api_job(
                 error_code="SourceRefused",
                 error_message=str(exc)[:4000],
                 duration_ms=int((time.monotonic() - started) * 1000),
+                attempt_no=attempt_no,
             ))
-            raise
+            refused_exc = exc
+            break
         except Exception as exc:
             err = classify(exc)
             failed += 1
+            streak.record(api_id, err)
             run_ledger.append(RunLedgerEntry(
                 job_type="API",
                 job_id=job_id,
@@ -619,15 +693,25 @@ def execute_api_job(
                 error_code=type(err).__name__,
                 error_message=str(err)[:4000],
                 duration_ms=int((time.monotonic() - started) * 1000),
+                attempt_no=attempt_no,
             ))
 
     uploaded_uris: dict[str, str] = dict(binary_uris)
     extra_uris: dict[str, dict[str, str]] = {}
     if bundled_rows and sink_type != "BINARY":
         sink = api_spec.engine.sink
-        if not sink.is_repeated and scrape_spec.save_mode == "overwrite":
-            # Deterministic filename so re-running the same day replaces in-place
-            # instead of leaving duplicate batch files under dt=YYYYMMDD/.
+        # Use a deterministic filename only on a clean single-pass overwrite so
+        # partial flushes (before SourceRefused) or resumed passes never wipe
+        # previously uploaded partitions from the same day.
+        is_clean_overwrite = (
+            not sink.is_repeated
+            and scrape_spec.save_mode == "overwrite"
+            and attempt_no == 1
+            and skipped == 0
+            and refused_exc is None
+            and breaker_skipped == 0
+        )
+        if is_clean_overwrite:
             batch_name = job_id.lower()
         else:
             batch_name = f"{job_id.lower()}_{now_kst().strftime('%H%M%S')}"
@@ -671,10 +755,14 @@ def execute_api_job(
                     error_message=f"publish failed: {err}"[:4000],
                     record_count=entry.record_count,
                     duration_ms=entry.duration_ms,
+                    attempt_no=attempt_no,
                 ))
             raise
         for entry in pending_success:
             run_ledger.append(replace(entry, output_uris=dict(uploaded_uris)))
+
+    if refused_exc is not None:
+        raise refused_exc
 
     result: dict[str, Any] = {
         "job_id": job_id,
@@ -682,10 +770,12 @@ def execute_api_job(
         "api_id": api_id,
         "partitions_succeeded": succeeded,
         "partitions_failed": failed,
-        "partitions_skipped": skipped,
+        "partitions_skipped": skipped + breaker_skipped,
         "rows": len(bundled_rows),
         "uris": uploaded_uris,
     }
+    if breaker_skipped:
+        result["breaker_skipped"] = breaker_skipped
     if extra_uris:
         result["extra_uris"] = extra_uris
     if persisted_tokens:
@@ -702,6 +792,8 @@ def execute_job(
     limit: int | None = None,
     ledger: LocalRunLedger | None = None,
     skip_unconfigured_targets: bool = True,
+    fail_streak: _FailStreak | None = None,
+    attempt_no: int = 1,
 ) -> dict[str, Any]:
     """Dispatch one job by ``job_id`` across ``api_job`` and ``etl_job``."""
     kind = job_type.upper() if job_type else None
@@ -709,6 +801,7 @@ def execute_job(
         return execute_api_job(
             snapshot, job_id, target_date=target_date, limit=limit,
             ledger=ledger, skip_unconfigured_targets=skip_unconfigured_targets,
+            fail_streak=fail_streak, attempt_no=attempt_no,
         )
     if kind == "ETL":
         return execute_etl_job(
@@ -726,6 +819,7 @@ def execute_job(
         return execute_api_job(
             snapshot, job_id, target_date=target_date, limit=limit,
             ledger=ledger, skip_unconfigured_targets=skip_unconfigured_targets,
+            fail_streak=fail_streak, attempt_no=attempt_no,
         )
     if in_etl:
         return execute_etl_job(
@@ -735,14 +829,47 @@ def execute_job(
     raise ConfigError(f"No api_job or etl_job row for {job_id!r} in local snapshot")
 
 
+def _api_meta_for_job(snapshot: DailyConfigSnapshot, job_id: str) -> tuple[str | None, str, str | None]:
+    """Return ``(api_id, host, session_login_api_id)`` for one ``api_job`` row."""
+    job_row = snapshot.api_jobs.get(job_id)
+    if not job_row:
+        return None, "", None
+    api_id = job_row.get("api_id")
+    api_row = snapshot.apis.get(api_id) if api_id else None
+    if not api_row:
+        return api_id, "", None
+    try:
+        spec = ApiSpec.model_validate(api_row["spec_json"])
+    except Exception:
+        return api_id, "", None
+    return api_id, host_for_api_spec(spec), spec.engine.session.login
+
+
 def execute_schedule_cycle(
     snapshot: DailyConfigSnapshot,
     schedule_tag: str,
     *,
     target_date: str | None = None,
     ledger: LocalRunLedger | None = None,
+    fail_streak_limit: int | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> list[dict[str, Any]]:
-    """Run all active ``api_job`` + ``etl_job`` rows for ``schedule_tag`` ordered by ``run_order``."""
+    """Run all active ``api_job`` + ``etl_job`` rows for ``schedule_tag`` ordered by ``run_order``.
+
+    Restores v2's three failure-isolation layers for v3:
+    1. Per-job isolation: one failing API or ETL job is logged as FAILED and
+       does not abort unrelated jobs in the same cycle.
+    2. Per-API consecutive failure breaker (``_FailStreak`` / ``FAIL_STREAK_LIMIT``):
+       stops hammering a dead endpoint and logs remaining partitions/jobs as SKIPPED.
+    3. Per-host refusal deferral (``SourceRefused`` + ``host_policy.cooldown_sec``):
+       defers only the refused host's remaining jobs while other hosts run, waits
+       out the remaining cooldown window, re-authenticates once if configured, and
+       retries deferred jobs once (``attempt_no=2``).
+    """
+    day = target_date or now_kst().strftime("%Y%m%d")
+    run_ledger = ledger or LocalRunLedger(day)
+    streak = _FailStreak(limit=fail_streak_limit)
+
     items: list[tuple[int, int, str, str]] = []
     for row in snapshot.api_jobs.values():
         if row.get("is_active") and row.get("schedule_tag") == schedule_tag:
@@ -753,6 +880,184 @@ def execute_schedule_cycle(
     items.sort()
 
     results: list[dict[str, Any]] = []
+    deferred: dict[str, list[tuple[str, str]]] = {}
+    deferred_since: dict[str, float] = {}
+    attempts: dict[str, int] = {}
+
+    def _run_one(jid: str, jtype: str, *, attempt_no: int) -> dict[str, Any] | None:
+        before_count = len(run_ledger.read_all())
+        try:
+            return execute_job(
+                snapshot,
+                jid,
+                job_type=jtype,
+                target_date=day,
+                ledger=run_ledger,
+                fail_streak=streak,
+                attempt_no=attempt_no,
+            )
+        except SourceRefused:
+            raise
+        except Exception as exc:
+            err = classify(exc)
+            api_id = snapshot.api_jobs.get(jid, {}).get("api_id") if jtype == "API" else None
+            if len(run_ledger.read_all()) == before_count:
+                run_ledger.append(RunLedgerEntry(
+                    job_type=jtype,
+                    job_id=jid,
+                    api_id=api_id,
+                    partition_key="JOB",
+                    target_date=day,
+                    status=err.log_status,
+                    error_code=type(err).__name__,
+                    error_message=str(err)[:4000],
+                    attempt_no=attempt_no,
+                ))
+            return {
+                "job_id": jid,
+                "job_type": jtype,
+                "api_id": api_id,
+                "status": err.log_status,
+                "error_code": type(err).__name__,
+                "error": str(err)[:500],
+            }
+
     for _, _, jid, jtype in items:
-        results.append(execute_job(snapshot, jid, job_type=jtype, target_date=target_date, ledger=ledger))
+        if jtype == "API":
+            api_id, host, _ = _api_meta_for_job(snapshot, jid)
+            if host and host in deferred:
+                deferred[host].append((jid, jtype))
+                continue
+            if api_id and streak.is_tripped(api_id):
+                run_ledger.append(RunLedgerEntry(
+                    job_type="API",
+                    job_id=jid,
+                    api_id=api_id,
+                    partition_key="JOB",
+                    target_date=day,
+                    status="SKIPPED",
+                    error_code="BreakerSkipped",
+                    error_message=f"{api_id}: {streak.limit} consecutive failures this cycle",
+                ))
+                results.append({
+                    "job_id": jid,
+                    "job_type": "API",
+                    "api_id": api_id,
+                    "status": "SKIPPED",
+                    "error_code": "BreakerSkipped",
+                })
+                continue
+        else:
+            host = ""
+
+        attempts[jid] = attempts.get(jid, 0) + 1
+        try:
+            res = _run_one(jid, jtype, attempt_no=attempts[jid])
+            if res is not None:
+                results.append(res)
+        except SourceRefused as exc:
+            blocked_host = exc.host or host or jid
+            deferred_since.setdefault(blocked_host, time.monotonic())
+            deferred.setdefault(blocked_host, []).append((jid, jtype))
+
+    # Deferred retry pass: wait out each refused host's cooldown_sec, re-login once, and retry once.
+    for host, pending in deferred.items():
+        cooldown = cooldown_for_host(host, host_policies=snapshot.host_policies)
+        elapsed = time.monotonic() - deferred_since.get(host, time.monotonic())
+        wait_sec = max(0.0, cooldown - elapsed)
+        if wait_sec > 0:
+            sleep_fn(wait_sec)
+
+        login_id: str | None = None
+        for jid, jtype in pending:
+            if jtype == "API":
+                _, _, candidate = _api_meta_for_job(snapshot, jid)
+                if candidate:
+                    login_id = candidate
+                    break
+
+        if login_id:
+            try:
+                _run_session_login(snapshot, login_id)
+            except Exception as exc:
+                err = classify(exc)
+                for jid, jtype in pending:
+                    api_id = snapshot.api_jobs.get(jid, {}).get("api_id") if jtype == "API" else None
+                    run_ledger.append(RunLedgerEntry(
+                        job_type=jtype,
+                        job_id=jid,
+                        api_id=api_id,
+                        partition_key="HOST_COOLDOWN",
+                        target_date=day,
+                        status="BLOCKED",
+                        error_code=type(err).__name__,
+                        error_message=f"{host}: re-login failed after {int(cooldown)}s cooldown: {err}"[:4000],
+                        attempt_no=2,
+                    ))
+                    results.append({
+                        "job_id": jid,
+                        "job_type": jtype,
+                        "api_id": api_id,
+                        "status": "BLOCKED",
+                        "error_code": type(err).__name__,
+                        "error": f"{host}: re-login failed after cooldown: {err}"[:500],
+                    })
+                continue
+
+        for idx, (jid, jtype) in enumerate(pending):
+            api_id = snapshot.api_jobs.get(jid, {}).get("api_id") if jtype == "API" else None
+            if api_id and streak.is_tripped(api_id):
+                run_ledger.append(RunLedgerEntry(
+                    job_type="API",
+                    job_id=jid,
+                    api_id=api_id,
+                    partition_key="JOB",
+                    target_date=day,
+                    status="SKIPPED",
+                    error_code="BreakerSkipped",
+                    error_message=f"{api_id}: {streak.limit} consecutive failures this cycle",
+                ))
+                results.append({
+                    "job_id": jid,
+                    "job_type": "API",
+                    "api_id": api_id,
+                    "status": "SKIPPED",
+                    "error_code": "BreakerSkipped",
+                })
+                continue
+            attempts[jid] = attempts.get(jid, 0) + 1
+            try:
+                res = _run_one(jid, jtype, attempt_no=attempts[jid])
+                if res is not None:
+                    results.append(res)
+            except SourceRefused as exc:
+                results.append({
+                    "job_id": jid,
+                    "job_type": jtype,
+                    "api_id": api_id,
+                    "status": "BLOCKED",
+                    "error_code": "SourceRefused",
+                    "error": str(exc)[:500],
+                })
+                for rem_jid, rem_type in pending[idx + 1:]:
+                    rem_api = snapshot.api_jobs.get(rem_jid, {}).get("api_id") if rem_type == "API" else None
+                    run_ledger.append(RunLedgerEntry(
+                        job_type=rem_type,
+                        job_id=rem_jid,
+                        api_id=rem_api,
+                        partition_key="HOST_BLOCKED",
+                        target_date=day,
+                        status="SKIPPED",
+                        error_code="HostBlocked",
+                        error_message=f"{host}: refused again after {int(cooldown)}s cooldown",
+                    ))
+                    results.append({
+                        "job_id": rem_jid,
+                        "job_type": rem_type,
+                        "api_id": rem_api,
+                        "status": "SKIPPED",
+                        "error_code": "HostBlocked",
+                    })
+                break
+
     return results
