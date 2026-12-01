@@ -79,6 +79,11 @@ INSERT INTO duckdb_view (view_name, sql_text, fallback_sql, is_active, note) VAL
     $$SELECT CAST(NULL AS VARCHAR) AS src_name, CAST(NULL AS VARCHAR) AS table_name, CAST(NULL AS VARCHAR) AS column_name, CAST(NULL AS VARCHAR) AS code_value WHERE FALSE$$,
     TRUE, '자동 수확 코드값 카탈로그 스냅샷'
 ),
+(
+    'krx_isin_srch',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/krx_isin_srch.parquet')$$,
+    NULL, TRUE, 'KRX 표준코드 과거 조회 스냅샷 (ELS/DLB/채권 등)'
+),
 
 -- ----------------------------------------------------------------------------
 -- [2] 읽기 스냅샷 / 쓰기 raw_clean 분리 대상 (채권 누적 스냅샷)

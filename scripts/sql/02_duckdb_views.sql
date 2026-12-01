@@ -103,6 +103,9 @@ SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/ksd_bond_no_detail.parquet
 CREATE OR REPLACE VIEW src_code AS
 SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/src_code.parquet');
 
+CREATE OR REPLACE VIEW krx_isin_srch AS
+SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/krx_isin_srch.parquet');
+
 -- 아래 3개는 최초 ETL/수집 파일이 OCI 에 1건 이상 적재된 뒤 실행
 -- CREATE OR REPLACE VIEW ksd_bond_info AS
 -- SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/ksd_bond_info.parquet');
