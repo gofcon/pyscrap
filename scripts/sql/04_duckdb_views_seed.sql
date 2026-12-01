@@ -119,6 +119,16 @@ INSERT INTO duckdb_view (view_name, sql_text, fallback_sql, is_active, note) VAL
     NULL, TRUE, '선물옵션 3분 시세 일별 정제 뷰'
 ),
 (
+    'v_kis_futopt_price1_daily',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/daily/kis_futopt_price1/**/*.parquet', hive_partitioning = true, union_by_name = true)$$,
+    NULL, TRUE, '선물옵션 3분 체결시세(futs_prpr<>0) 일별 정제 뷰'
+),
+(
+    'v_krx_opt_daily',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/daily/krx_opt_daily/**/*.parquet', hive_partitioning = true, union_by_name = true)$$,
+    NULL, TRUE, 'KRX 옵션 일별 시세 정제 뷰'
+),
+(
     'v_krx_etf_daily',
     $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/daily/krx_etf_daily/**/*.parquet', hive_partitioning = true, union_by_name = true)$$,
     NULL, TRUE, 'KRX ETF 일별 시세 정제 뷰'
@@ -127,6 +137,21 @@ INSERT INTO duckdb_view (view_name, sql_text, fallback_sql, is_active, note) VAL
     'v_ace_etf_pdf_daily',
     $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/daily/ace_etf_pdf/**/*.parquet', hive_partitioning = true, union_by_name = true)$$,
     NULL, TRUE, 'ACE ETF PDF 일별 정제 뷰'
+),
+(
+    'v_kis_futopt_chart_monthly',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/monthly/kis_futopt_chart/**/*.parquet', hive_partitioning = true, union_by_name = true)$$,
+    NULL, TRUE, '선물옵션 분봉 월별 Compaction 아카이브 뷰'
+),
+(
+    'v_kis_futopt_price_monthly',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/monthly/kis_futopt_price/**/*.parquet', hive_partitioning = true, union_by_name = true)$$,
+    NULL, TRUE, '선물옵션 3분 시세 월별 Compaction 아카이브 뷰'
+),
+(
+    'v_krx_opt_monthly',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/monthly/krx_opt_daily/**/*.parquet', hive_partitioning = true, union_by_name = true)$$,
+    NULL, TRUE, 'KRX 옵션 월별 Compaction 아카이브 뷰'
 )
 ON CONFLICT (view_name) DO UPDATE SET
     sql_text     = EXCLUDED.sql_text,
