@@ -282,7 +282,7 @@ def dry_run_api(
             api_id=api_id,
             raw_count=0,
             cleaned_count=0,
-            contract=ContractResult(ok=True, action="commit"),
+            contract=ContractResult(action="commit", ok=True, row_count=0),
             columns=[],
             sample_rows=[],
         )
@@ -294,7 +294,11 @@ def dry_run_api(
             api_id=api_id,
             raw_count=len(meta_rows),
             cleaned_count=len(meta_rows),
-            contract=ContractResult(ok=bool(meta_rows), action="commit" if meta_rows else "fail"),
+            contract=ContractResult(
+                action="commit" if meta_rows else "fail",
+                ok=bool(meta_rows),
+                row_count=len(meta_rows),
+            ),
             columns=["file_name", "size_bytes"],
             sample_rows=meta_rows[:sample_limit],
         )

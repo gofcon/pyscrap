@@ -398,9 +398,9 @@ INSERT INTO etl_job (
         incoming AS (
             SELECT
                 isin,
-                MIN(substr(trade_at, 1, 8))                 AS first_seen,
+                MIN(substr(trade_at, 1, 8))                    AS first_seen,
                 arg_max(kor_secn_nm,   substr(trade_at, 1, 8)) AS kor_secn_nm,
-                arg_max(secn_kacd,     substr(trade_at, 1, 8)) AS secn_kacd,
+                CAST(NULL AS VARCHAR)                          AS secn_kacd,
                 arg_max(codevalue_nm,  substr(trade_at, 1, 8)) AS codevalue_nm,
                 arg_max(issuco_custno, substr(trade_at, 1, 8)) AS issuco_custno,
                 arg_max(issu_dt,       substr(trade_at, 1, 8)) AS issu_dt
@@ -414,12 +414,12 @@ INSERT INTO etl_job (
         SELECT
             COALESCE(t.isin,          s.isin)          AS isin,
             COALESCE(t.kor_secn_nm,   s.kor_secn_nm)   AS kor_secn_nm,
-            COALESCE(t.secn_kacd,     s.secn_kacd)     AS secn_kacd,
+            COALESCE(CAST(t.secn_kacd AS VARCHAR), s.secn_kacd) AS secn_kacd,
             COALESCE(t.codevalue_nm,  s.codevalue_nm)  AS codevalue_nm,
             COALESCE(t.issuco_custno, s.issuco_custno) AS issuco_custno,
             COALESCE(t.issu_dt,       s.issu_dt)       AS issu_dt,
             COALESCE(t.first_seen,    s.first_seen)    AS first_seen,
-            t.description,
+            CAST(t.description AS VARCHAR)             AS description,
             CURRENT_TIMESTAMP AS updated_at
         FROM existing t
         FULL OUTER JOIN incoming s ON t.isin = s.isin
