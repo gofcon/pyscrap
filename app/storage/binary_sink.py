@@ -1,6 +1,6 @@
 """Safe binary/ZIP staging and ``v3/binary/`` multi-target S3 uploader.
 
-Handles ``sink_type='BINARY'`` downloads from both HTTP (e.g. ``DART_DOCUMENT``)
+Handles ``output_type='FILE'`` downloads from both HTTP (e.g. ``DART_DOCUMENT``)
 and Playwright browser download steps, with Zip Slip neutralization and SHA-256
 metadata records returned for optional catalog Parquet logging.
 """
@@ -28,21 +28,25 @@ def _safe_filename(name: str, fallback: str = "download.bin") -> str:
 def publish_binary_payload(
     content: bytes,
     *,
-    staging: dict[str, Any],
+    target_name: str = "misc",
+    staging: dict[str, Any] | None = None,
     params: dict[str, Any],
     fallback_name: str = "download.bin",
+    target_buckets: Iterable[str] | None = None,
     targets: Iterable[str] = ("oci",),
     prefix: str | None = None,
     skip_unconfigured_targets: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
-    """Upload raw or unzipped binary bytes to ``v3/binary/<group>/<filename>``.
+    """Upload raw or unzipped binary bytes to ``v3/binary/<target_name>/<filename>``.
 
     Returns ``(metadata_records, last_uploaded_uris)``.
     """
-    group = _safe_filename(str(staging.get("group") or "misc"), fallback="misc")
-    raw_name = str(staging.get("name") or fallback_name)
+    st = staging or {}
+    folder = _safe_filename(str(target_name or st.get("group") or "misc"), fallback="misc")
+    raw_name = str(st.get("name") or fallback_name)
     resolved_name = _safe_filename(substitute_placeholders(raw_name, params), fallback=_safe_filename(fallback_name))
-    unzip = bool(staging.get("unzip", False))
+    unzip = bool(st.get("unzip", False))
+    buckets = tuple(target_buckets) if target_buckets is not None else tuple(targets)
 
     items: list[tuple[str, bytes]] = []
     if unzip and zipfile.is_zipfile(io.BytesIO(content)):
@@ -60,16 +64,16 @@ def publish_binary_payload(
     records: list[dict[str, Any]] = []
     last_uris: dict[str, str] = {}
     for fname, body in items:
-        key = build_v3_key("binary", group, fname, prefix=prefix)
+        key = build_v3_key("binary", folder, fname, prefix=prefix)
         uris = upload_bytes_to_targets(
             body,
             key,
-            targets=targets,
+            targets=buckets,
             skip_unconfigured=skip_unconfigured_targets,
         )
         last_uris = uris
         records.append({
-            "group_name": group,
+            "target_name": folder,
             "file_name": fname,
             "object_key": key,
             "size_bytes": len(body),

@@ -27,6 +27,7 @@ import httpx
 from app.errors import ConfigError, SessionExpired
 from app.ingest.http_fetcher import (
     _extract_json_records,
+    _extract_json_scalar,
     _merge_page_records,
     _resolve_text,
     _rows_to_records,
@@ -236,7 +237,7 @@ def _extract_dom_rows(page: Any, parse_cfg: dict[str, Any], selector: str) -> li
     if not (isinstance(rules, dict) and "rows" in rules):
         rules = parse_cfg
     if "rows" not in rules:
-        raise ConfigError(f"extract.parse requires 'rows' CSS selector for DOM extraction ({selector!r})")
+        raise ConfigError(f"response.parse requires 'rows' CSS selector for DOM extraction ({selector!r})")
     fields = rules.get("fields")
     result = page.evaluate(_EXTRACT_JS, {
         "rowSel": rules["rows"],
@@ -248,26 +249,26 @@ def _extract_dom_rows(page: Any, parse_cfg: dict[str, Any], selector: str) -> li
     return _rows_to_records([r for r in result if any(r)], rules)
 
 
-def collect_browser_bundle(
+def collect_browser_outputs(
     api_id: str,
     spec: ApiSpec,
     params: dict[str, Any],
     *,
     host_policies: dict[str, dict[str, Any]] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[tuple[str, bytes]]]:
+) -> tuple[dict[str, list[dict[str, Any]]], list[tuple[str, bytes]]]:
     """Execute one ``protocol='BROWSER'`` ``ApiSpec``.
 
-    Returns ``(primary_records, extra_records_by_target, downloads)``.
-    For ``response_type='session'``, saves Playwright storage state and returns empty lists.
+    Returns ``(outputs_by_target_name, downloads)``.
+    For ``response_type='session'``, saves Playwright storage state and returns empty results.
     """
     _, PlaywrightTimeoutError = _import_playwright()
     work_params = dict(params)
-    ext = spec.engine.extract
-    rtype = (ext.response_type or "dom").lower()
+    resp_spec = spec.engine.response
+    rtype = (resp_spec.response_type or "dom").lower()
     if rtype == "auto":
         rtype = "dom"
     pag = spec.engine.pagination
-    extra_map = ext.extra_selectors or {}
+    outputs = spec.engine.outputs
 
     if pag is not None and pag.mode == "page":
         work_params.setdefault(pag.param, pag.start)
@@ -276,7 +277,7 @@ def collect_browser_bundle(
         with _open_page(api_id, spec, work_params) as page:
             captured: list[Any] = []
             if rtype == "xhr":
-                url_pat = (ext.parse or {}).get("url") or ""
+                url_pat = (resp_spec.parse or {}).get("url") or ""
 
                 def _on_resp(resp: Any) -> None:
                     if url_pat and url_pat not in resp.url:
@@ -298,51 +299,61 @@ def collect_browser_bundle(
                 st_path = session_state_path(browser_state_key(api_id, spec))
                 st_path.parent.mkdir(parents=True, exist_ok=True)
                 page.context.storage_state(path=str(st_path))
-                return [], {}, []
+                return {}, []
 
             if rtype == "binary":
                 if not downloads:
                     raise ConfigError(f"{api_id}: browser behavior produced no downloads")
-                return [], {}, downloads
+                return {}, downloads
+
+            if not outputs:
+                return {}, downloads
 
             if rtype == "xhr":
                 if not captured:
-                    raise ConfigError(f"{api_id}: no XHR response matched pattern {(ext.parse or {}).get('url')!r}")
-                bodies = captured if (ext.parse or {}).get("pick") == "all" else captured[-1:]
-                primary: list[dict[str, Any]] = []
-                extras: dict[str, list[dict[str, Any]]] = {t: [] for t in extra_map.values()}
+                    raise ConfigError(f"{api_id}: no XHR response matched pattern {(resp_spec.parse or {}).get('url')!r}")
+                bodies = captured if (resp_spec.parse or {}).get("pick") == "all" else captured[-1:]
+                out_map: dict[str, list[dict[str, Any]]] = {o.target_name: [] for o in outputs}
                 for body in bodies:
-                    primary.extend(_extract_json_records(body, ext.selector))
-                    for sel, tgt in extra_map.items():
-                        extras[tgt].extend(_extract_json_records(body, sel))
-                return primary, extras, downloads
+                    for out in outputs:
+                        recs = _extract_json_records(body, out.selector)
+                        if out.merge_fields and recs:
+                            injected = {
+                                col: _extract_json_scalar(body, src)
+                                for src, col in out.merge_fields.items()
+                            }
+                            for rec in recs:
+                                rec.update(injected)
+                        out_map[out.target_name].extend(recs)
+                return out_map, downloads
 
             # rtype == "dom"
-            parse_cfg = ext.parse or {}
+            parse_cfg = resp_spec.parse or {}
             if pag is None or pag.mode not in ("page", "click", "scroll"):
-                primary = _extract_dom_rows(page, parse_cfg, ext.selector)
-                extras = {tgt: _extract_dom_rows(page, parse_cfg, sel) for sel, tgt in extra_map.items()}
-                return primary, extras, downloads
+                out_map = {
+                    out.target_name: _extract_dom_rows(page, parse_cfg, out.selector)
+                    for out in outputs
+                }
+                return out_map, downloads
 
             page_delay = spec.engine.pacing.page_delay_sec
             if page_delay is None:
                 page_delay = float(os.environ.get("PAGE_DELAY_SEC", "0.3"))
 
-            accum: list[dict[str, Any]] = []
-            seen: dict[str, int] = {}
-            extra_accum: dict[str, list[dict[str, Any]]] = {t: [] for t in extra_map.values()}
-            extra_seen: dict[str, dict[str, int]] = {t: {} for t in extra_map.values()}
+            accum: dict[str, list[dict[str, Any]]] = {o.target_name: [] for o in outputs}
+            seen: dict[str, dict[str, int]] = {o.target_name: {} for o in outputs}
+            primary_out = outputs[0]
             previous: list[dict[str, Any]] | None = None
 
             for _ in range(1, pag.max_pages + 1):
-                page_recs = _extract_dom_rows(page, parse_cfg, ext.selector)
+                page_recs = _extract_dom_rows(page, parse_cfg, primary_out.selector)
                 if not page_recs or page_recs == previous:
                     break
-                _merge_page_records(accum, seen, page_recs)
-                for sel, tgt in extra_map.items():
-                    e_recs = _extract_dom_rows(page, parse_cfg, sel)
+                _merge_page_records(accum[primary_out.target_name], seen[primary_out.target_name], page_recs)
+                for out in outputs[1:]:
+                    e_recs = _extract_dom_rows(page, parse_cfg, out.selector)
                     if e_recs:
-                        _merge_page_records(extra_accum[tgt], extra_seen[tgt], e_recs)
+                        _merge_page_records(accum[out.target_name], seen[out.target_name], e_recs)
                 previous = page_recs
 
                 if pag.mode == "page":
@@ -372,7 +383,7 @@ def collect_browser_bundle(
                 if page_delay > 0:
                     time.sleep(page_delay)
 
-            return accum, extra_accum, downloads
+            return accum, downloads
     except PlaywrightTimeoutError as exc:
         if spec.engine.session.login:
             raise SessionExpired(f"{api_id}: {str(exc).splitlines()[0]}") from exc

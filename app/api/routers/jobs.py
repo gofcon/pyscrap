@@ -9,30 +9,63 @@ from fastapi import APIRouter, HTTPException, Query
 from app.errors import ConfigError, SourceRefused
 from app.core.batch_cache import DailyConfigSnapshot, LocalRunLedger
 from app.pipeline.executor import dry_run_api, execute_job, execute_schedule_cycle, now_kst
-from app.core.neon_sync import mirror_user_tables_to_parquet, pull_daily_snapshot
+from app.core.neon_sync import (
+    mirror_user_tables_to_parquet,
+    publish_snapshot_to_bucket,
+    pull_daily_snapshot,
+    pull_snapshot_from_bucket,
+)
 
 router = APIRouter(prefix="/jobs", tags=["actions"])
 
 
 @router.post("/sync-config")
-def sync_config(mirror_user_parquet: bool = Query(default=False)) -> dict[str, Any]:
-    """Pull daily config snapshot from Neon DB (and optionally mirror manual tables to v3/snapshot/)."""
+def sync_config(
+    mirror_user_parquet: bool = Query(default=False),
+    publish_bucket: bool = Query(default=False),
+    from_bucket: bool = Query(default=False),
+    force: bool = Query(default=False),
+    bucket_target: str = Query(default="oci"),
+) -> dict[str, Any]:
+    """Pull daily config snapshot from Neon DB (or private bucket via ETag)."""
+    if from_bucket:
+        snap, path, updated = pull_snapshot_from_bucket(target=bucket_target, force=force)
+        return {
+            "snapshot_path": str(path),
+            "source": "bucket",
+            "updated": updated,
+            "api_mst": len(snap.apis),
+            "api_job": len(snap.api_jobs),
+            "etl_job": len(snap.etl_jobs),
+            "host_policy": len(snap.host_policies),
+            "duckdb_view": len(snap.duckdb_views),
+            "user_tables": len(snap.user_tables),
+        }
+
     snap, path = pull_daily_snapshot()
     mirrored = mirror_user_tables_to_parquet(snap) if mirror_user_parquet else {}
+    published_uri: str | None = None
+    published_etag: str | None = None
+    if publish_bucket:
+        published_uri, published_etag = publish_snapshot_to_bucket(path, target=bucket_target)
     return {
         "snapshot_path": str(path),
+        "source": "neon",
         "api_mst": len(snap.apis),
         "api_job": len(snap.api_jobs),
         "etl_job": len(snap.etl_jobs),
         "host_policy": len(snap.host_policies),
         "duckdb_view": len(snap.duckdb_views),
+        "user_tables": len(snap.user_tables),
         "mirrored": mirrored,
+        "published_uri": published_uri,
+        "published_etag": published_etag,
     }
 
 
 @router.post("/dry-run/{api_id}")
 def dry_run(api_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
-    """Fetch 1 request, cleanse, and evaluate contract without uploading or logging."""
+    """Fetch 1 request, cleanse, and evaluate validation without uploading or logging."""
     payload = body or {}
     snap = DailyConfigSnapshot.load()
     try:
@@ -48,11 +81,12 @@ def dry_run(api_id: str, body: dict[str, Any] | None = None) -> dict[str, Any]:
         "api_id": res.api_id,
         "raw_count": res.raw_count,
         "cleaned_count": res.cleaned_count,
-        "contract_ok": res.contract.ok,
-        "contract_action": res.contract.action,
-        "violations": res.contract.violations,
+        "validation_ok": res.validation.ok,
+        "validation_action": res.validation.action,
+        "violations": res.validation.violations,
         "columns": res.columns,
         "sample_rows": res.sample_rows,
+        "outputs": res.outputs,
     }
 
 

@@ -103,7 +103,7 @@ def get_api_mst_history(
 
 @router.post("/api-mst", status_code=201, tags=["api_mst"])
 def create_api_mst(body: dict[str, Any], conn: NeonConnDep) -> dict[str, Any]:
-    required = ("api_id", "api_name", "source_name", "protocol", "sink_type", "spec_json")
+    required = ("api_id", "api_name", "source_name", "protocol", "output_type", "spec_json")
     missing = [k for k in required if not body.get(k)]
     if missing:
         raise HTTPException(422, f"missing required field(s): {missing}")
@@ -117,8 +117,8 @@ def create_api_mst(body: dict[str, Any], conn: NeonConnDep) -> dict[str, Any]:
             """
             INSERT INTO api_mst (
                 api_id, api_name, source_name, domain, protocol,
-                sink_type, status, schema_version, spec_json, note
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
+                output_type, status, spec_json, note
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s)
             RETURNING *
             """,
             (
@@ -127,9 +127,8 @@ def create_api_mst(body: dict[str, Any], conn: NeonConnDep) -> dict[str, Any]:
                 body["source_name"],
                 body.get("domain"),
                 body["protocol"],
-                body["sink_type"],
+                body["output_type"],
                 body.get("status", "DRAFT"),
-                int(body.get("schema_version", 1)),
                 spec_str,
                 body.get("note"),
             ),
@@ -141,7 +140,7 @@ def create_api_mst(body: dict[str, Any], conn: NeonConnDep) -> dict[str, Any]:
 
 @router.patch("/api-mst/{api_id}", tags=["api_mst"])
 def update_api_mst(api_id: str, body: dict[str, Any], conn: NeonConnDep) -> dict[str, Any]:
-    allowed = {"api_name", "source_name", "domain", "protocol", "sink_type", "status", "schema_version", "spec_json", "note"}
+    allowed = {"api_name", "source_name", "domain", "protocol", "output_type", "status", "spec_json", "note"}
     unknown = set(body) - allowed
     if unknown:
         raise HTTPException(400, f"unknown field(s): {sorted(unknown)}")
@@ -359,7 +358,7 @@ def create_etl_job(body: dict[str, Any], conn: NeonConnDep) -> dict[str, Any]:
             "sql_text": body.get("sql_text", ""),
             "output_layer": body.get("output_layer", "daily"),
             "target_name": body.get("target_name", ""),
-            "targets": body.get("targets") or ["oci"],
+            "target_buckets": body.get("target_buckets") or body.get("targets") or ["oci"],
             "memory_limit": body.get("memory_limit", "1GB"),
             "threads": body.get("threads", 2),
             "min_rows": body.get("min_rows", 0),
@@ -373,7 +372,7 @@ def create_etl_job(body: dict[str, Any], conn: NeonConnDep) -> dict[str, Any]:
             """
             INSERT INTO etl_job (
                 job_id, schedule_tag, run_order, is_active,
-                output_layer, target_name, targets, memory_limit,
+                output_layer, target_name, target_buckets, memory_limit,
                 threads, min_rows, sql_text, note
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING *
@@ -385,7 +384,7 @@ def create_etl_job(body: dict[str, Any], conn: NeonConnDep) -> dict[str, Any]:
                 bool(body.get("is_active", True)),
                 spec.output_layer,
                 spec.target_name,
-                spec.targets,
+                spec.target_buckets,
                 spec.memory_limit,
                 spec.threads,
                 spec.min_rows,
@@ -402,7 +401,7 @@ def create_etl_job(body: dict[str, Any], conn: NeonConnDep) -> dict[str, Any]:
 def update_etl_job(job_id: str, body: dict[str, Any], conn: NeonConnDep) -> dict[str, Any]:
     allowed = {
         "schedule_tag", "run_order", "is_active", "output_layer", "target_name",
-        "targets", "memory_limit", "threads", "min_rows", "sql_text", "note",
+        "target_buckets", "memory_limit", "threads", "min_rows", "sql_text", "note",
     }
     unknown = set(body) - allowed
     if unknown:
@@ -424,7 +423,7 @@ def update_etl_job(job_id: str, body: dict[str, Any], conn: NeonConnDep) -> dict
             "sql_text": merged["sql_text"],
             "output_layer": merged["output_layer"],
             "target_name": merged["target_name"],
-            "targets": list(merged["targets"]),
+            "target_buckets": list(merged["target_buckets"]),
             "memory_limit": merged["memory_limit"],
             "threads": merged["threads"],
             "min_rows": merged["min_rows"],

@@ -115,6 +115,7 @@ def publish_parquet_batch(
     target_date: str,
     layer: str = "raw_clean",
     batch_name: str | None = None,
+    target_buckets: Iterable[str] | None = None,
     targets: Iterable[str] = ("oci",),
     prefix: str | None = None,
     delete_local: bool = True,
@@ -125,14 +126,18 @@ def publish_parquet_batch(
     Hive partition layout:
     - ``raw_clean``: ``v3/raw_clean/<target>/dt=YYYYMMDD/<batch>.parquet``
     - ``snapshot``:  ``v3/snapshot/<target>.parquet``
+    - ``mart``:      ``v3/mart/<target>.parquet``
     - ``daily``:     ``v3/daily/<target>/ym=YYYYMM/dt=YYYYMMDD/<batch>.parquet``
     - ``monthly``:   ``v3/monthly/<target>/ym=YYYYMM/<batch>.parquet``
     """
     filename = f"{batch_name or uuid.uuid4().hex[:12]}.parquet"
+    buckets = tuple(target_buckets) if target_buckets is not None else tuple(targets)
     if layer == "raw_clean":
         key = build_v3_key("raw_clean", target_name, f"dt={target_date}", filename, prefix=prefix)
     elif layer == "snapshot":
         key = build_v3_key("snapshot", f"{target_name}.parquet", prefix=prefix)
+    elif layer == "mart":
+        key = build_v3_key("mart", f"{target_name}.parquet", prefix=prefix)
     elif layer == "daily":
         ym = target_date[:6]
         key = build_v3_key("daily", target_name, f"ym={ym}", f"dt={target_date}", filename, prefix=prefix)
@@ -147,7 +152,7 @@ def publish_parquet_batch(
     uploaded = upload_file_to_targets(
         local_path,
         key,
-        targets=targets,
+        targets=buckets,
         delete_local=delete_local,
         skip_unconfigured=skip_unconfigured_targets,
     )

@@ -17,7 +17,7 @@ from app.pipeline.duckdb_runner import build_duckdb_config, register_s3_secrets
 
 router = APIRouter(prefix="/results", tags=["results"])
 _TARGET_RE = re.compile(r"^[a-z0-9_]+$")
-_READABLE_LAYERS = ("snapshot", "daily", "monthly", "raw_clean")
+_READABLE_LAYERS = ("snapshot", "mart", "daily", "monthly", "raw_clean")
 
 
 def build_result_parquet_uri(
@@ -34,8 +34,8 @@ def build_result_parquet_uri(
     if not _TARGET_RE.match(target_name):
         raise ValueError(f"invalid target_name {target_name!r}")
     pfx = prefix or v3_prefix()
-    if layer == "snapshot":
-        return f"s3://{oci_bucket}/{pfx}/snapshot/{target_name}.parquet"
+    if layer in ("snapshot", "mart"):
+        return f"s3://{oci_bucket}/{pfx}/{layer}/{target_name}.parquet"
     if layer == "raw_clean":
         if dt:
             return f"s3://{oci_bucket}/{pfx}/raw_clean/{target_name}/dt={dt}/*.parquet"
@@ -55,7 +55,7 @@ def build_result_parquet_uri(
 
 @router.get("/targets")
 def list_result_targets(
-    layer: str = Query(default="snapshot", pattern="^(snapshot|daily|monthly|raw_clean)$"),
+    layer: str = Query(default="snapshot", pattern="^(snapshot|mart|daily|monthly|raw_clean)$"),
     storage: str = Query(default="oci"),
 ) -> list[str]:
     """List available target names under ``v3/<layer>/``."""
@@ -65,7 +65,7 @@ def list_result_targets(
     client = get_client(storage)
     paginator = client.get_paginator("list_objects_v2")
     names: set[str] = set()
-    if layer == "snapshot":
+    if layer in ("snapshot", "mart"):
         for page in paginator.paginate(Bucket=bkt, Prefix=base):
             for obj in page.get("Contents", []):
                 rel = obj["Key"][len(base):]
@@ -99,7 +99,7 @@ def query_parquet_results(
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
-    hive = ", hive_partitioning=true" if layer != "snapshot" else ""
+    hive = ", hive_partitioning=true" if layer not in ("snapshot", "mart") else ""
     with DUCKDB_SEMAPHORE:
         con = duckdb.connect(":memory:", config=build_duckdb_config(memory_limit="256MB", threads=2))
         try:

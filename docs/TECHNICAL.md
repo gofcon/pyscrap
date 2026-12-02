@@ -17,14 +17,15 @@ v1/v2와 달리 오타나 없는 키를 넣으면 실행 중 조용히 무시되
 ### 1.2 핵심 테이블 (Neon DB · 단일 `public` 스키마)
 
 ```text
-api_mst          API 수집 명세 (~57행)     어떻게 요청·파싱·정제·검증·저장할 것인가 (spec_json)
+api_mst          API 수집 명세 (~57행)     어떻게 요청·파싱·정제·검증·저장할 것인가 (output_type, spec_json)
 api_mst_hist     변경 감사 이력            api_mst UPDATE/DELETE 시 트리거가 직전 행을 자동 백업
 api_job          API 수집 실행 정의 (~96행) 어느 주기에 어떤 파라미터 조합으로 돌릴 것인가 (params_json)
-etl_job          DuckDB 후처리 SQL 정의     원천 Parquet -> snapshot / daily / monthly 가공 SQL
+etl_job          DuckDB 후처리 SQL 정의     원천 Parquet -> snapshot / daily / monthly / mart 가공 SQL
 duckdb_view      DuckDB 공통 뷰 레지스트리  params_json · etl_job 에서 이름만으로 참조할 버킷 Parquet 뷰 선언
 v_schedule_job   통합 스케줄 뷰             api_job + etl_job 을 schedule_tag, run_order 순으로 합쳐 조회
 job_log          통합 실행 원장             API / ETL 성공·실패·EMPTY·BLOCKED 기록 (야간 1회 벌크 적재)
 host_policy      호스트별 속도·쿨다운 정책   도메인 접미사별 최소 요청 간격 및 차단 대기 시간
+user_*           수기 보정 테이블 (6개+)     public.user_% 자동 탐색·미러링 (user_etf, user_code, user_code_map, user_krx_index, user_index, user_fuopt_info)
 ```
 
 > **v1/v2와의 차이**: v1/v2의 `api_job_builder` → `api_job`(날짜×종목 행 사전 생성) 구조는 폐기되었다. v3에서는 `api_job` 행 자체가 실행 정의(구 빌더)이며, 날짜×종목 조합은 **실행 시점에 메모리에서 동적으로 전개**한다.
@@ -33,16 +34,18 @@ host_policy      호스트별 속도·쿨다운 정책   도메인 접미사별 
 
 ```text
 ① 장전 동기화 (06:30, Neon 접속 1회)
-   python3 -m app.cli sync-config --mirror-user-parquet
-   └─ Neon (api_mst, api_job, etl_job, host_policy, 수기 테이블)
+   python3 -m app.cli sync-config --mirror-user-parquet [--publish-bucket]
+   └─ Neon (api_mst, api_job, etl_job, host_policy, duckdb_view, public.user_% 자동 탐색)
       ──▶ 로컬 data/cache/config_snapshot.json 저장
-      ──▶ 수기 테이블(user_etf 등) -> OCI v3/snapshot/*.parquet 미러링
+      ──▶ public.user_% -> OCI v3/snapshot/user_*.parquet 자동 미러링
+      ──▶ (--publish-bucket 시) 비공개 OCI v3/meta/config_snapshot.json 발행
+          (원격 배치 VM 은 sync-config --from-bucket 으로 ETag 변경 시에만 다운로드, Neon 접속 0회)
 
 ② 하루 전체 배치 (07:00 ~ 22:00+, Neon 접속 0회)
    python3 -m app.cli run-cycle <schedule_tag>
-   ├─ api_job : params_json 축 전개(DuckDB) -> HTTP/Browser 수집 -> cleanse -> contract
+   ├─ api_job : params_json 축 전개(DuckDB) -> HTTP/Browser 수집 -> outputs[] 별 cleanse -> validation (All-or-Nothing)
    │            -> ZSTD Parquet 번들 생성 -> OCI(/R2) v3/raw_clean/ 또는 v3/binary/ 업로드
-   ├─ etl_job : DuckDB 고정 러너가 sql_text 실행 -> v3/snapshot/ · v3/daily/ · v3/monthly/ 업로드
+   ├─ etl_job : DuckDB 고정 러너가 sql_text 실행 -> v3/snapshot/ · v3/daily/ · v3/monthly/ · v3/mart/ 업로드
    └─ 실행 결과는 로컬 NDJSON 원장(data/logs/ledger/job_log_YYYYMMDD.ndjson)에 즉시 누적
 
 ③ 야간 로그 반영 (23:45, Neon 접속 1회)
@@ -56,11 +59,13 @@ host_policy      호스트별 속도·쿨다운 정책   도메인 접미사별 
 
 | 레이어 | 객체 키 규칙 | 생성 주체 | 용도 |
 | --- | --- | --- | --- |
-| `raw_clean` | `v3/raw_clean/<target>/dt=YYYYMMDD/<batch>.parquet` | `api_job` | 수집 직후 기계 정제된 원본 (기본 30일 보관 후 `purge-raw`) |
-| `snapshot` | `v3/snapshot/<target>.parquet` | `etl_job` / `sync-config` | 금융 마스터(`mst_etf`, `mst_fuopt` 등), 수기 미러, 최신 스냅샷 |
+| `raw_clean` | `v3/raw_clean/<target>/dt=YYYYMMDD/<batch>.parquet` | `api_job` (`PARQUET`) | 수집 직후 기계 정제된 원본 (기본 30일 보관 후 `purge-raw`) |
+| `snapshot` | `v3/snapshot/<target>.parquet` | `etl_job` / `sync-config` | 금융 마스터(`mst_etf`, `mst_fuopt`, `mst_code` 등), `user_*` 미러, 최신 누적 스냅샷 |
 | `daily` | `v3/daily/<target>/ym=YYYYMM/dt=YYYYMMDD/YYYYMMDD.parquet` | `etl_job` | 일별 중복 제거·정규화 정제본 |
 | `monthly` | `v3/monthly/<target>/ym=YYYYMM/YYYYMM.parquet` | `etl_job` | 월별 정렬 Compaction 아카이브 |
-| `binary` | `v3/binary/<group>/<filename>` | `api_job` (`BINARY`) | 공시 원문(ZIP/PDF 등) 바이너리 파일 |
+| `mart` | `v3/mart/<target>.parquet` | `etl_job` (`mart`) | 수동/분석용 통합 마트 (`schedule_tag='manual'` 권장, 정본 레이어와 격리) |
+| `binary` | `v3/binary/<target>/<filename>` | `api_job` (`FILE`) | 공시 원문(ZIP/PDF 등) 바이너리 파일 |
+| `meta` | `v3/meta/config_snapshot.json` | `sync-config --publish-bucket` | 원격 배치 VM ETag 동기화용 설정 스냅샷 (비공개 버킷 전용) |
 
 ---
 
@@ -75,9 +80,8 @@ host_policy      호스트별 속도·쿨다운 정책   도메인 접미사별 
 | `source_name` | ● | `VARCHAR(20)` | 출처 그룹 (`KIS`, `KRX`, `DART`, `ACE` 등). 인덱스·필터용 |
 | `domain` | | `VARCHAR(20)` | 도메인 분류 (`ETF`, `FUOPT`, `BOND`, `STOCK` 등) |
 | `protocol` | ● | `'HTTP'` \| `'BROWSER'` | 수집 전송 방식. `BROWSER`는 Playwright Chromium 사용 |
-| `sink_type` | ● | `'PARQUET'` \| `'BINARY'` \| `'SESSION'` | 결과 처리 방식 (`PARQUET`: 레코드 저장, `BINARY`: 파일 업로드, `SESSION`: 로그인 쿠키 저장) |
+| `output_type` | ● | `'PARQUET'` \| `'FILE'` \| `'AUTH'` | 결과 처리 방식 (`PARQUET`: 레코드 Parquet 저장, `FILE`: 원문 바이너리 업로드, `AUTH`: 로그인 쿠키 또는 OAuth 토큰 발급 전용 — 버킷 미저장) |
 | `status` | ● | `'DRAFT'` \| `'ACTIVE'` \| `'PAUSED'` | 상태 (기본 `DRAFT`). 새 API는 `DRAFT`로 등록 후 `dry-run` 검증 뒤 `ACTIVE` 전환 권장 |
-| `schema_version` | ● | `SMALLINT` (기본 `1`) | `spec_json` 스키마 버전 |
 | `spec_json` | ● | `JSONB` (`engine` 키 필수) | 실제 수집 명세. 아래 2.2~2.11 참조 |
 | `note` | | `VARCHAR(400)` | 운영 메모 |
 | `updated_at` | 자동 | `TIMESTAMPTZ` | `BEFORE UPDATE` 트리거가 자동 갱신하며 직전 행을 `api_mst_hist`에 백업 |
@@ -85,18 +89,29 @@ host_policy      호스트별 속도·쿨다운 정책   도메인 접미사별 
 ### 2.2 `spec_json` 최상위 구조 (`engine` + `ext`)
 
 `spec_json`은 정확히 두 개의 최상위 키만 허용한다 (`app/core/spec.py`의 `ApiSpec`).
+`engine` 내부는 **단일 입력·실행 블록(`request`, `pagination`, `session`, `pacing`, `response`, `execution`)**과 **0..N개 산출물 배열(`outputs[]`)**로 명확히 분리된다.
 
 ```json
 {
   "engine": {
     "request":    { ... },
     "pagination": { ... },
-    "extract":    { ... },
-    "cleanse":    { ... },
-    "contract":   { ... },
+    "response":   { ... },
+    "execution":  { ... },
     "session":    { ... },
     "pacing":     { ... },
-    "sink":       { ... }
+    "outputs": [
+      {
+        "selector": "output1",
+        "target_name": "kis_etf",
+        "layer": "raw_clean",
+        "target_buckets": ["oci"],
+        "merge_fields": {},
+        "row_stamp": {},
+        "cleanse": { ... },
+        "validation": { ... }
+      }
+    ]
   },
   "ext": {
     "owner": "quant",
@@ -107,10 +122,10 @@ host_policy      호스트별 속도·쿨다운 정책   도메인 접미사별 
 
 | 최상위 키 | 필수 | 검증 방식 | 역할 |
 | --- | :---: | --- | --- |
-| `engine` | ● | **엄격 (`extra="forbid"`)** | Python 엔진이 해석하는 모든 필드. 오타·미지원 키가 있으면 즉시 `ValidationError` |
+| `engine` | ● | **엄격 (`extra="forbid"` + 교차 `@model_validator`)** | Python 엔진이 해석하는 모든 필드. 오타·미지원 키·교차 불일치(`payload_type`/`payload_*`, `html_block`의 `parse.blocks`, `snapshot_column`↔`execution.is_repeated`, 중복 `(layer, target_name)`)가 있으면 즉시 `ValidationError` |
 | `ext` | | 자유 (`dict[str, Any]`) | 운영자·SQL·관리 UI가 쓰는 자유 메타데이터. Python 수정이나 DDL 변경 없이 임의 키 추가 가능 |
 
-`engine` 내부에서 **필수는 `request` 하나**이며, 나머지 7개 블록은 모두 기본값이 있어 필요한 항목만 적으면 된다. 단 `sink_type`이 `'PARQUET'` 또는 `'BINARY'`인 `api_job` 실행 시에는 `engine.sink`가 반드시 있어야 한다 (`sink_type='SESSION'`은 생략 가능).
+`engine` 내부에서 **필수는 `request` 하나**이며, 나머지 블록은 기본값이 있다. `output_type='AUTH'`는 `outputs: []`(버킷 적재 0건), `'FILE'`은 `outputs` 1개(`layer='binary'`), `'PARQUET'`은 `outputs` 1..N개를 가진다. 다중 `outputs`는 **All-or-Nothing 검증** 후 모든 출력이 통과할 때만 일괄 업로드한다.
 
 ---
 
@@ -199,33 +214,31 @@ host_policy      호스트별 속도·쿨다운 정책   도메인 접미사별 
 
 ---
 
-### 2.4 `engine.extract` — 응답 파싱·다중 출력·토큰 저장
+### 2.4 `engine.response` & `engine.execution` — 응답 파싱·인코딩·토큰 저장·실행 단위
 
 ```json
-"extract": {
-  "response_type": "auto",
-  "selector": "output1",
-  "extra_selectors": {
-    "output2": "kis_etf_pdf"
-  },
+"response": {
+  "response_type": "json",
+  "encoding": null,
   "parse": {},
-  "merge_fields": {
-    "output1.stck_bsop_date": "bsop_date"
-  },
   "persist_env": {
     "access_token": "KIS_ACCESS_TOKEN"
   }
+},
+"execution": {
+  "job_key_params": ["SHORT_CODE", "DATE"],
+  "is_repeated": false
 }
 ```
 
-| 필드 | 기본값 | 타입 | 설명 |
+| 블록 · 필드 | 기본값 | 타입 | 설명 |
 | --- | --- | --- | --- |
-| `response_type` | `"auto"` | 아래 13종 중 택1 | 응답 본문 해석 방식 |
-| `selector` | `"."` | `string` | 주 레코드 배열/객체를 꺼낼 경로 |
-| `extra_selectors` | `{}` | `dict[str, str]` | `{셀렉터: 추가_target_name}`. 1회 응답에서 보조 배열을 별도 타깃 Parquet으로 함께 저장 (`KIS_ETF_PDF`, `KIS_FUTOPT_CHART` 등) |
-| `parse` | `{}` | `dict[str, Any]` | `response_type`별 세부 파싱 옵션 (아래 표 참조) |
-| `merge_fields` | `{}` | `dict[str, str]` | `{원본_JSON_경로: 주입할_컬럼명}`. JSON 응답의 다른 가지(스칼라 값)를 추출된 모든 레코드에 공통 주입 |
-| `persist_env` | `{}` | `dict[str, str]` | `{응답_필드명: 저장할_토큰키}`. 첫 번째 레코드의 필드 값을 `data/cache/session_store.json`(권한 `0600`)에 원자적으로 저장 (`.env`는 절대 덮어쓰지 않음). 보안 차단 키는 거부됨 |
+| `response.response_type` | `"auto"` | 아래 13종 중 택1 | 응답 본문 해석 방식 |
+| `response.encoding` | `null` | `string` \| `null` | HTML/XML/텍스트 응답의 명시적 문자 인코딩 (`"euc-kr"`, `"cp949"`, `"utf-8"` 등). 생략 시 HTTP 헤더/자동 감지 사용 |
+| `response.parse` | `{}` | `dict[str, Any]` | `response_type`별 세부 파싱 옵션 (아래 표 참조) |
+| `response.persist_env` | `{}` | `dict[str, str]` | `{응답_JSON_경로: 저장할_토큰키}`. 응답에서 추출한 토큰을 `data/cache/session_store.json`(권한 `0600`)에 원자적으로 저장 (`.env`는 절대 덮어쓰지 않음). `KIS_TOKEN_REFRESH*`는 `output_type='AUTH'` + `outputs: []`와 조합해 버킷에 평문 토큰이 적재되지 않도록 차단 |
+| `execution.job_key_params` | `[]` | `list[str]` | 파티션 식별키(`job_log.partition_key`)를 구성할 파라미터 키 목록 (`"_"`로 결합, 빈 목록이면 `"ALL"`). **당일 멱등성 스킵 판정의 기준** |
+| `execution.is_repeated` | `false` | `bool` | `false`: 하루 1회성 수집(당일 `SUCCESS` 파티션 자동 스킵). `true`: 장중 3분/5분 등 반복 스냅샷(스킵 없이 시각 접미사 파일로 누적) |
 
 #### `response_type` 13종 일람
 
@@ -240,10 +253,10 @@ host_policy      호스트별 속도·쿨다운 정책   도메인 접미사별 
 | `html_block` | HTTP | CSS 셀렉터로 HTML 블록 원문 추출 (`parse`: `blocks` 필수 CSS 셀렉터, `label` 선택 CSS 셀렉터 → `{block_index, html, label}` 생성) |
 | `xlsx` | HTTP | `openpyxl`로 워크북 읽기 (`parse`: `sheet` 기본 `0`, `skip_rows`, `has_header`, `fields`) |
 | `xls` | HTTP | `xlrd`로 구형 엑셀 읽기 (`parse`: `sheet` 기본 `0`, `skip_rows`, `has_header`, `fields`) |
-| `binary` | HTTP / BROWSER | `sink_type='BINARY'`용. HTTP는 응답 바이트, BROWSER는 `download` 액션 수집 바이트를 `v3/binary/`로 업로드 |
-| `dom` | BROWSER | 페이지 DOM에서 JS 1회 IPC로 행 추출 (`parse`: `rows` 필수, `fields` 딕셔너리 또는 배열, `cells` 기본 `"td, th"`). `fields`가 `{col: "css"}` 또는 `{col: {"css": "...", "attr": "href"}}` 형태면 직접 딕셔너리 레코드 생성, 리스트/생략이면 `cells`로 읽은 뒤 `_rows_to_records` 적용. `extra_selectors` 사용 시 `parse.<selector>` 하위 규칙도 지원 |
-| `xhr` | BROWSER | `behavior` 실행 중 발생한 XHR/Fetch JSON 응답을 가로챔 (`parse`: `url` 부분 일치 필터, `pick`: `"all"`이면 전부, 생략 시 마지막 1건). 이후 `selector`·`extra_selectors`를 JSON 경로로 추출 |
-| `session` | HTTP / BROWSER | `sink_type='SESSION'`용. 로그인 후 쿠키/스토리지 상태를 `data/state/<key>.json`에 저장 |
+| `binary` | HTTP / BROWSER | `output_type='FILE'`용. HTTP는 응답 바이트, BROWSER는 `download` 액션 수집 바이트를 `v3/binary/<target_name>/`로 업로드 |
+| `dom` | BROWSER | 페이지 DOM에서 JS 1회 IPC로 행 추출 (`parse`: `rows` 필수, `fields` 딕셔너리 또는 배열, `cells` 기본 `"td, th"`). `fields`가 `{col: "css"}` 또는 `{col: {"css": "...", "attr": "href"}}` 형태면 직접 딕셔너리 레코드 생성, 리스트/생략이면 `cells`로 읽은 뒤 `_rows_to_records` 적용. 다중 `outputs[]` 시 `parse.<selector>` 하위 규칙도 지원 |
+| `xhr` | BROWSER | `behavior` 실행 중 발생한 XHR/Fetch JSON 응답을 가로챔 (`parse`: `url` 부분 일치 필터, `pick`: `"all"`이면 전부, 생략 시 마지막 1건). 이후 각 `outputs[]`의 `selector`·`merge_fields`를 JSON 경로로 추출·주입 |
+| `session` | HTTP / BROWSER | `output_type='AUTH'`용. 로그인 후 쿠키/스토리지 상태를 `data/state/<key>.json`에 저장 |
 
 #### 표 형식 공통 `parse` 옵션 (`delimited`, `zip_delimited`, `html_table`, `xlsx`, `xls`, `dom` 배열 모드)
 
@@ -310,9 +323,9 @@ host_policy      호스트별 속도·쿨다운 정책   도메인 접미사별 
 
 ---
 
-### 2.6 `engine.cleanse` — 기계적 정제 파이프라인
+### 2.6 `outputs[].cleanse` — 기계적 정제 파이프라인
 
-v1/v2에서 벤더별 ORM Mixin(`VendorRecordBase`, `MdcRecordBase`, `EtfPdfDateMixin`)으로 흩어져 있던 정제 로직을 설정으로 일원화했다.
+v1/v2에서 벤더별 ORM Mixin(`VendorRecordBase`, `MdcRecordBase`, `EtfPdfDateMixin`)으로 흩어져 있던 정제 로직을 `outputs[]` 항목별 설정으로 일원화했다.
 
 ```json
 "cleanse": {
@@ -343,7 +356,7 @@ v1/v2에서 벤더별 ORM Mixin(`VendorRecordBase`, `MdcRecordBase`, `EtfPdfDate
 
 각 레코드는 다음 순서로 하나의 딕셔너리로 합쳐진 뒤 필터가 적용된다.
 1. `meta`: 엔진이 자동 각인하는 `api_id`, `job_id`, `target_date`
-2. `key_params`: `sink.row_stamp` + `sink.snapshot_column`으로 각인된 값
+2. `key_params`: `outputs[].row_stamp` + `outputs[].snapshot_column`으로 각인된 값
 3. `raw`: 외부 API 응답에서 파싱된 실제 레코드 (**최우선** — 원천 응답에 같은 컬럼이 있으면 각인값을 덮어씀)
 4. 키 소문자화(`lowercase_keys`) → `rename` → `keep_columns`/`drop_columns` 필터링 → `"*"` 규칙 → 컬럼별 규칙
 
@@ -364,12 +377,12 @@ v1/v2에서 벤더별 ORM Mixin(`VendorRecordBase`, `MdcRecordBase`, `EtfPdfDate
 
 ---
 
-### 2.7 `engine.contract` — 적재 전 데이터 품질 계약 검사
+### 2.7 `outputs[].validation` — 적재 전 데이터 품질 검증 (All-or-Nothing)
 
-HTTP 200 OK를 받았지만 본문이 비어 있거나 `"데이터가 없습니다."` 같은 쓰레기 값이 온 경우를 Parquet 업로드 전에 차단한다.
+HTTP 200 OK를 받았지만 본문이 비어 있거나 `"데이터가 없습니다."` 같은 쓰레기 값이 온 경우를 Parquet 업로드 전에 차단한다. 다중 `outputs[]` API는 **모든 출력의 `validation`을 통과할 때만** 일괄 업로드하며, 하나라도 실패하면 부분 업로드를 수행하지 않는다.
 
 ```json
-"contract": {
+"validation": {
   "empty_policy": "keep_previous",
   "min_rows": 1,
   "not_null_fields": ["short_code", "std_dt"],
@@ -397,9 +410,9 @@ HTTP 200 OK를 받았지만 본문이 비어 있거나 `"데이터가 없습니�
 
 ---
 
-### 2.8 `engine.session` — 로그인·쿠키 공유·차단 감지
+### 2.8 `engine.session` — 로그인·OAuth 토큰 갱신·쿠키 공유·차단 감지
 
-로그인이 필요한 사이트(예: KRX 데이터포털 `data.krx.co.kr`)는 **로그인 전용 행(`sink_type='SESSION'`)**과 **수집 행**을 분리해 연결한다.
+로그인이 필요한 사이트(예: KRX 데이터포털 `data.krx.co.kr`) 또는 OAuth 토큰 발급(예: `KIS_TOKEN_REFRESH`)은 **인증 전용 행(`output_type='AUTH'`, `outputs: []`)**과 **수집 행**을 분리해 연결한다.
 
 ```json
 "session": {
@@ -413,21 +426,21 @@ HTTP 200 OK를 받았지만 본문이 비어 있거나 `"데이터가 없습니�
 
 | 필드 | 타입 | 어디에 쓰는가 | 설명 |
 | --- | --- | --- | --- |
-| `login` | `string` \| `null` | **수집 행** | 세션 만료(`SessionExpired`) 시 자동으로 호출할 로그인 `api_id`. 재로그인 후 **딱 1회만 자동 재시도** (계정 잠금 방지) |
+| `login` | `string` \| `null` | **수집 행** | 세션/토큰 만료(`SessionExpired`) 시 자동으로 호출할 `AUTH` `api_id` (쿠키 로그인과 OAuth `persist_env` 재발급 모두 통합 지원). 재인증 후 **딱 1회만 자동 재시도** (계정 잠금 방지) |
 | `logged_out` | `string` \| `null` | **수집 행** | HTTP: 응답 본문 앞 4,000자에 이 문자열이 포함되면 `SessionExpired` 발생.<br>BROWSER: 페이지에 이 CSS 셀렉터가 존재하면 `SessionExpired` 발생 |
-| `blocked` | `string` \| `null` | **수집 행 (HTTP)** | 응답 본문 앞 4,000자에 이 문자열이 포함되면 `SourceRefused` (`job_log.status='BLOCKED'`) 발생 후 사이클 중단 |
-| `expect` | `string` \| `null` | **로그인 행 (`SESSION`)** | HTTP 로그인 응답 본문에 이 문자열이 없으면 로그인 실패(`SessionExpired`) 처리 |
-| `state` | `string` \| `null` | **로그인·수집 행** | 쿠키 상태 파일 키 (`data/state/<state>.json`, 권한 `0600`). 생략 시 `request.url`의 호스트명 사용. **HTTP 로그인 쿠키와 Playwright `storage_state`가 동일한 JSON 형식을 공유**하므로 HTTP로 로그인하고 BROWSER로 수집하거나 그 반대도 가능 |
+| `blocked` | `string` \| `null` | **수집 행 (HTTP)** | 응답 본문 앞 4,000자에 이 문자열이 포함되면 `SourceRefused` (`job_log.status='BLOCKED'`) 발생 후 호스트 쿨다운 지연 처리 |
+| `expect` | `string` \| `null` | **인증 행 (`AUTH`)** | HTTP 로그인 응답 본문에 이 문자열이 없으면 로그인 실패(`SessionExpired`) 처리 |
+| `state` | `string` \| `null` | **인증·수집 행** | 쿠키 상태 파일 키 (`data/state/<state>.json`, 권한 `0600`). 생략 시 `request.url`의 호스트명 사용. **HTTP 로그인 쿠키와 Playwright `storage_state`가 동일한 JSON 형식을 공유**하므로 HTTP로 로그인하고 BROWSER로 수집하거나 그 반대도 가능 |
 
 > **참고**: `protocol='BROWSER'`에서 `session.login`이 설정되어 있고 Playwright 타임아웃(`PlaywrightTimeoutError`)이 발생하면 세션 만료로 로그인 화면에 리다이렉트된 경우가 많으므로 엔진이 이를 `SessionExpired`로 변환해 자동 재로그인을 시도한다.
 
-#### 실전 예시 (`KRX_DATA_LOGIN`)
+#### 실전 예시 (`KRX_DATA_LOGIN` — 쿠키 인증 / `KIS_TOKEN_REFRESH` — OAuth 토큰 인증)
 
 ```json
 {
   "api_id": "KRX_DATA_LOGIN",
   "protocol": "HTTP",
-  "sink_type": "SESSION",
+  "output_type": "AUTH",
   "spec_json": {
     "engine": {
       "request": {
@@ -445,8 +458,9 @@ HTTP 200 OK를 받았지만 본문이 비어 있거나 `"데이터가 없습니�
           "skipDup": "Y"
         }
       },
-      "extract": { "response_type": "session" },
-      "session": { "expect": "\"_error_code\":\"CD001\"" }
+      "response": { "response_type": "session" },
+      "session": { "expect": "\"_error_code\":\"CD001\"" },
+      "outputs": []
     }
   }
 }
@@ -454,13 +468,14 @@ HTTP 200 OK를 받았지만 본문이 비어 있거나 `"데이터가 없습니�
 
 ---
 
-### 2.9 `engine.pacing` — 호출 속도·지연·타임아웃
+### 2.9 `engine.pacing` — 호출 속도·지연·타임아웃·재시도
 
 ```json
 "pacing": {
   "min_interval_sec": 0.5,
   "page_delay_sec": 0.3,
-  "timeout_sec": 30.0
+  "timeout_sec": 30.0,
+  "max_retries": 3
 }
 ```
 
@@ -469,61 +484,74 @@ HTTP 200 OK를 받았지만 본문이 비어 있거나 `"데이터가 없습니�
 | `min_interval_sec` | `null` | 이 API의 최소 요청 간격(초). `host_policy`의 간격(없으면 기본 `0.15`초)과 비교해 **`max(host_policy, api_min)`** 적용 |
 | `page_delay_sec` | `null` | 페이징 다음 페이지 호출 전 대기 시간(초). 생략 시 환경변수 `PAGE_DELAY_SEC` (기본 `0.3`초) |
 | `timeout_sec` | `null` | HTTP 요청 타임아웃(초). 생략 시 클라이언트 기본 `30.0`초 |
+| `max_retries` | `null` | 일시적 오류(`SourceUnavailable`) 시 HTTP 최대 시도 횟수(1~10, 생략 시 기본 `3`) |
 
 `host_policy` 테이블은 호스트명의 **가장 긴 접미사(longest-suffix)**로 매칭된다 (예: `papi.aceetf.co.kr` → `aceetf.co.kr` 정책 적용).
 
 ---
 
-### 2.10 `engine.sink` — 저장 대상·파티션·각인·바이너리 스테이징
+### 2.10 `engine.outputs[]` — 산출물 파이프라인 (0..N개)
+
+1회 API 응답에서 0개(`AUTH`), 1개(일반 `PARQUET`/`FILE`), 또는 N개(예: `KIS_ETF_PDF`의 `output1`→`kis_etf` + `output2`→`kis_etf_pdf`)의 독립 산출물을 선언한다.
 
 ```json
-"sink": {
-  "target_name": "kis_etf",
-  "layer": "raw_clean",
-  "prefix": "v3",
-  "targets": ["oci"],
-  "mode": "append_snapshot",
-  "row_stamp": { "SHORT_CODE": "short_code" },
-  "job_key_params": ["SHORT_CODE"],
-  "is_repeated": true,
-  "snapshot_column": "snap_at",
-  "staging": {}
-}
+"outputs": [
+  {
+    "selector": "output1",
+    "target_name": "kis_etf",
+    "layer": "raw_clean",
+    "target_buckets": ["oci"],
+    "merge_fields": { "output1.stck_bsop_date": "bsop_date" },
+    "row_stamp": { "SHORT_CODE": "short_code" },
+    "snapshot_column": "snap_at",
+    "cleanse": { "lowercase_keys": true, "rules": { "*": ["strip", "blank_to_null"] } },
+    "validation": { "empty_policy": "succeed", "min_rows": 0 }
+  },
+  {
+    "selector": "output2",
+    "target_name": "kis_etf_pdf",
+    "layer": "raw_clean",
+    "target_buckets": ["oci"],
+    "row_stamp": { "SHORT_CODE": "short_code" },
+    "cleanse": { "lowercase_keys": true, "rules": { "*": ["strip", "blank_to_null"] } },
+    "validation": { "empty_policy": "succeed" }
+  }
+]
 ```
 
 | 필드 | 필수 | 기본값 | 설명 |
 | --- | :---: | --- | --- |
-| `target_name` | ● | - | 버킷 하위 데이터셋 이름 (`v3/<layer>/<target_name>/...`) |
-| `layer` | | `"raw_clean"` | `'raw_clean'` \| `'snapshot'` \| `'daily'` \| `'monthly'` \| `'binary'`. 일반 수집은 `"raw_clean"`, 파일 다운로드는 `"binary"` |
-| `prefix` | | `"v3"` | 버킷 최상위 격리 접두사 |
-| `targets` | | `["oci"]` | 업로드할 S3 타깃 목록. 2단계 웹 UI 서빙 시 `["oci", "r2"]`로 지정하면 동일 Parquet 1개를 순차 업로드 (미설정 타깃은 `skip_unconfigured_targets=True`로 자동 스킵) |
-| `mode` | | `"replace_partition"` | `'replace_partition'` \| `'append_snapshot'` \| `'upsert'` (논리적 적재 의도 메타) |
-| `row_stamp` | | `{}` | `{잡파라미터키: 레코드컬럼명}`. 수집된 모든 행에 요청 파라미터 값을 컬럼으로 각인 (예: `{"FUNDCD": "fundcd", "STD_DT": "std_dt"}`) |
-| `job_key_params` | | `[]` | 파티션 식별키(`job_log.partition_key`)를 구성할 파라미터 키 목록 (`"_"`로 결합, 빈 목록이면 `"ALL"`). **당일 멱등성 스킵 판정의 기준** |
-| `is_repeated` | | `false` | `false`: 하루 1회성 수집 → 당일 이미 `SUCCESS`한 `(partition_key, target_date)`는 자동 스킵, `save_mode='overwrite'` 시 결정적 파일명(`<job_id>.parquet`)으로 제자리 덮어쓰기.<br>`true`: 장중 3분/5분 등 반복 스냅샷 → 매번 스킵 없이 실행하며 시각 접미사(`<job_id>_HHMMSS.parquet`)로 누적 |
-| `snapshot_column` | | `null` | 반복 수집 시각을 각인할 컬럼명 (예: `"snap_at"`, `"trade_at"`). `api_job.snapshot_unit` 단위(예: `3m`)로 절삭한 `YYYYMMDDHHMMSS` KST 문자열을 기록. **제약: `is_repeated=true`일 때만 설정 가능** |
-| `staging` | | `{}` | `sink_type='BINARY'` 전용 업로드 규칙 (아래 참조) |
+| `selector` | | `"."` | 응답 본문에서 이 출력의 레코드를 꺼낼 경로 (`"."`=루트, `"a.b"`=중첩 키, XML XPath 등) |
+| `target_name` | ● | - | 버킷 하위 데이터셋 이름 (`v3/<layer>/<target_name>/...`). 동일 `outputs[]` 내 `(layer, target_name)` 중복 금지 |
+| `layer` | | `"raw_clean"` | `'raw_clean'` \| `'snapshot'` \| `'daily'` \| `'monthly'` \| `'mart'` \| `'binary'`. 일반 수집은 `"raw_clean"`, 파일 다운로드는 `"binary"` |
+| `target_buckets` | | `["oci"]` | 업로드할 S3 버킷 타깃 목록 (`["oci", "r2"]` 지정 시 미설정 타깃은 `skip_unconfigured_targets=True`로 자동 스킵) |
+| `merge_fields` | | `{}` | `{원본_JSON_경로: 주입할_컬럼명}`. JSON/XHR 응답의 다른 가지(스칼라 값)를 추출된 모든 레코드에 공통 주입 |
+| `row_stamp` | | `{}` | `{잡파라미터키: 레코드컬럼명}`. 수집된 모든 행에 요청 파라미터 값을 컬럼으로 각인 |
+| `snapshot_column` | | `null` | 반복 수집 시각을 각인할 컬럼명 (`api_job.snapshot_unit` 단위로 절삭한 `YYYYMMDDHHMMSS` KST). **제약: `execution.is_repeated=true`일 때만 설정 가능** |
+| `cleanse` | | 기본 `CleanseSpec` | 이 출력에 적용할 기계적 정제 규칙 (2.6 참조) |
+| `validation` | | 기본 `ValidationSpec` | 이 출력에 적용할 적재 전 품질 검증 규칙 (2.7 참조) |
+| `staging` | | `null` | `output_type='FILE'` 전용 파일명·압축해제 규칙 (아래 참조) |
 
-#### `sink.staging` (`sink_type='BINARY'` 전용, `DART_DOCUMENT` 예시)
+#### `outputs[].staging` (`output_type='FILE'` 전용, `DART_DOCUMENT` 예시)
 
 ```json
-"sink": {
-  "target_name": "dart_document",
-  "layer": "binary",
-  "targets": ["oci"],
-  "row_stamp": { "RCEPT_NO": "rcept_no" },
-  "job_key_params": ["RCEPT_NO"],
-  "staging": {
-    "group": "dart_docs",
-    "name": ":RCEPT_NO.zip",
-    "unzip": true
+"outputs": [
+  {
+    "selector": ".",
+    "target_name": "dart_docs",
+    "layer": "binary",
+    "target_buckets": ["oci"],
+    "staging": {
+      "name": ":RCEPT_NO.zip",
+      "unzip": true
+    }
   }
-}
+]
 ```
 
-- `group` (기본 `"misc"`): `v3/binary/<group>/<filename>` 의 하위 그룹 폴더명
-- `name`: 저장할 파일명 템플릿 (`:KEY` 치환 지원, 생략 시 HTTP `Content-Disposition` 또는 URL 파일명 사용)
-- `unzip` (기본 `false`): `true`이고 ZIP 파일이면 압축을 풀어 내부 파일을 각각 업로드. 모든 파일명은 디렉터리 경로를 제거해 **Zip Slip 공격을 원천 차단**하며, 업로드 메타(`group_name`, `file_name`, `object_key`, `size_bytes`, `sha256`, `oci_uri`)를 기록한다.
+- 버킷 경로는 `target_name`으로 통일된다: `v3/binary/<target_name>/<filename>` (기존 `staging.group` 제거).
+- `name`: 저장할 파일명 템플릿 (`:KEY` 치환 지원, 생략 시 HTTP `Content-Disposition` 또는 URL 파일명 사용).
+- `unzip` (기본 `false`): `true`이고 ZIP 파일이면 압축을 풀어 내부 파일을 각각 업로드. 모든 파일명은 디렉터리 경로를 제거해 **Zip Slip 공격을 원천 차단**하며, 업로드 메타(`target_name`, `file_name`, `object_key`, `size_bytes`, `sha256`, `oci_uri`)를 기록한다.
 
 ---
 
@@ -570,9 +598,8 @@ Playwright는 첫 `BROWSER` 잡 실행 시에만 지연 임포트된다. 기본 
       ]
     },
     "pagination": { "mode": "page", "param": "PAGE", "start": 1, "max_pages": 150 },
-    "extract": {
+    "response": {
       "response_type": "dom",
-      "selector": "output",
       "parse": {
         "rows": "#tbody tr[name=dataTr]:has(a[href*='onPopupCode'])",
         "fields": {
@@ -588,15 +615,20 @@ Playwright는 첫 `BROWSER` 잡 실행 시에만 지연 임포트된다. 기본 
         }
       }
     },
-    "cleanse": { "rules": { "*": ["strip", "blank_to_null"] } },
-    "sink": {
-      "target_name": "krx_isin_srch",
-      "layer": "raw_clean",
-      "targets": ["oci"],
-      "row_stamp": { "CODE": "code" },
+    "execution": {
       "job_key_params": ["CODE", "GRNT_FROM", "GRNT_TO"],
       "is_repeated": false
-    }
+    },
+    "outputs": [
+      {
+        "selector": "output",
+        "target_name": "krx_isin_srch",
+        "layer": "raw_clean",
+        "target_buckets": ["oci"],
+        "row_stamp": { "CODE": "code" },
+        "cleanse": { "rules": { "*": ["strip", "blank_to_null"] } }
+      }
+    ]
   }
 }
 ```
@@ -614,8 +646,8 @@ Playwright는 첫 `BROWSER` 잡 실행 시에만 지연 임포트된다. 기본 
 | `schedule_tag` | ● | `VARCHAR(30)` (`'daily'`) | 묶음 스케줄 태그 (`daily_early`, `daily_start`, `3m_call`, `3m_put`, `daily_batch1`, `daily_batch2`, `daily_close`, `monthly_archive`) |
 | `run_order` | ● | `SMALLINT` (`100`) | 같은 `schedule_tag` 내 실행 순서 (오름차순. `api_job` 기본 100, `etl_job` 기본 200) |
 | `is_active` | ● | `BOOLEAN` (`TRUE`) | `FALSE`면 `run-cycle`에서 제외 (`run-job` 직접 지정 시에는 실행 가능) |
-| `snapshot_unit` | | `VARCHAR(10)` | 반복 스냅샷 시각 절삭 단위 (`"3m"`, `"5m"`, `"1h"`, `"1d"`). `sink.snapshot_column` 값 생성 시 적용 |
-| `save_mode` | ● | `'overwrite'` \| `'append'` | `is_repeated=false`일 때 `'overwrite'`면 파일명을 `<job_id>.parquet`로 고정해 같은 날 재실행 시 제자리 덮어쓰기. `'append'`거나 `is_repeated=true`면 `<job_id>_HHMMSS.parquet`로 누적 |
+| `snapshot_unit` | | `VARCHAR(10)` | 반복 스냅샷 시각 절삭 단위 (`"3m"`, `"5m"`, `"1h"`, `"1d"`). `outputs[].snapshot_column` 값 생성 시 적용 |
+| `save_mode` | ● | `'overwrite'` \| `'append'` | `execution.is_repeated=false`일 때 `'overwrite'`면 파일명을 `<job_id>.parquet`로 고정해 같은 날 재실행 시 제자리 덮어쓰기. `'append'`거나 `is_repeated=true`면 `<job_id>_HHMMSS.parquet`로 누적 |
 | `params_json` | ● | `JSONB` (`{}`) | 실행 시 전개할 파라미터 축 정의 (아래 3.2 참조) |
 
 ### 3.2 `params_json` — 3가지 축과 곱집합 전개
@@ -676,9 +708,9 @@ Playwright는 첫 `BROWSER` 잡 실행 시에만 지연 임포트된다. 기본 
 | `schedule_tag` | ● | `VARCHAR(30)` (`'daily_close'`) | 실행 스케줄 태그 |
 | `run_order` | ● | `SMALLINT` (`200`) | 실행 순서 (`api_job` 완료 뒤 실행되도록 보통 200 이상 부여) |
 | `is_active` | ● | `BOOLEAN` (`TRUE`) | 활성화 여부 |
-| `output_layer` | ● | `'snapshot'` \| `'daily'` \| `'monthly'` | 출력 계층. 엔진이 이 값과 `target_name`으로 버킷 경로를 고정 계산 |
+| `output_layer` | ● | `'snapshot'` \| `'daily'` \| `'monthly'` \| `'mart'` | 출력 계층. 엔진이 이 값과 `target_name`으로 버킷 경로를 고정 계산 (`mart`는 분석·수동 통합 산출물용, `schedule_tag='manual'` 권장) |
 | `target_name` | ● | `VARCHAR(100)` (`^[a-z0-9_]+$`) | 출력 데이터셋 이름 (소문자·숫자·밑줄만 허용) |
-| `targets` | ● | `TEXT[]` (`ARRAY['oci']`) | 업로드 버킷 목록 (2단계 웹 서빙 시 `ARRAY['oci','r2']`) |
+| `target_buckets` | ● | `TEXT[]` (`ARRAY['oci']`) | 업로드 버킷 목록 (2단계 웹 서빙 시 `ARRAY['oci','r2']`) |
 | `memory_limit` | ● | `VARCHAR(16)` (`'1GB'`) | DuckDB `memory_limit` (OCI Micro/A1 OOM 방지) |
 | `threads` | ● | `SMALLINT` (`2`, 1~8) | DuckDB 스레드 수 |
 | `min_rows` | ● | `INTEGER` (`0`) | 결과가 이 건수 미만이면 업로드하지 않고 `ValueError` 실패 처리 |
@@ -691,6 +723,7 @@ Playwright는 첫 `BROWSER` 잡 실행 시에만 지연 임포트된다. 기본 
 | `snapshot` | `v3/snapshot/<target_name>.parquet` |
 | `daily` | `v3/daily/<target_name>/ym=YYYYMM/dt=YYYYMMDD/YYYYMMDD.parquet` |
 | `monthly` | `v3/monthly/<target_name>/ym=YYYYMM/YYYYMM.parquet` |
+| `mart` | `v3/mart/<target_name>.parquet` |
 
 `sql_text`에서 쓸 수 있는 치환 변수 4종 및 `duckdb_view` 바인딩:
 - `${OCI_BUCKET}`: `S3_OCI_BUCKET` 환경변수 값
@@ -731,7 +764,7 @@ Playwright는 첫 `BROWSER` 잡 실행 시에만 지연 임포트된다. 기본 
    ```bash
    python3 -m app.cli dry-run NEW_API_ID --param STD_DT=20261127 --param CODE=005930 --sample 5
    ```
-   - `raw`, `cleaned`, `contract(ok=True)`, 최종 컬럼 목록과 샘플 행을 확인한다.
+   - `raw`, `cleaned`, `validation(ok=True)`, 다중 `outputs[]`별 결과, 최종 컬럼 목록과 샘플 행을 확인한다.
    - `:KEY` 치환 누락, 셀렉터 불일치, `cleanse` 필터 누락을 이 단계에서 모두 잡는다.
 4. **검증 완료 후 `api_mst.status = 'ACTIVE'` 전환 + `api_job` (및 필요 시 `etl_job`) 등록**
 5. **소량 파일럿 실행 후 본 배치 편입**
@@ -795,20 +828,20 @@ python3 -m app.cli run-cycle daily_close --from 20261116 --to 20261120
   - `GET/POST/PATCH/DELETE /api-mst`, `GET /api-mst/{api_id}/history`
   - `GET/POST/PATCH/DELETE /api-jobs`, `/etl-jobs`
   - `GET/PUT/DELETE /host-policies`, `GET/PUT/DELETE /duckdb-views`, `GET /schedule` (`v_schedule_job`)
-  - `POST /jobs/sync-config`, `/jobs/dry-run/{api_id}`, `/jobs/run/{job_id}`, `/jobs/run-cycle/{schedule_tag}`, `/jobs/flush-log`
+  - `POST /jobs/sync-config` (`?mirror_user_parquet=true&publish_bucket=true` 또는 `?from_bucket=true`), `/dry-run/{api_id}`, `/run/{job_id}`, `/run-cycle/{schedule_tag}`, `/flush-log`
   - `GET /job-logs` (`job_type`, `job_id`, `api_id`, `target_date`, `status`, `X-Total-Count` 헤더)
-  - `GET /results/targets?layer=snapshot|daily|monthly|raw_clean`, `GET /results/{layer}/{target_name}?ym=YYYYMM&dt=YYYYMMDD`
+  - `GET /results/targets?layer=snapshot|mart|daily|monthly|raw_clean`, `GET /results/{layer}/{target_name}?ym=YYYYMM&dt=YYYYMMDD`
 
 ---
 
 ## 8. 자주 겪는 함정
 
 - **Neon DB에서 설정을 고쳤는데 배치가 옛 설정으로 돈다**
-  → 배치는 Neon이 아니라 로컬 스냅샷(`data/cache/config_snapshot.json`)을 읽는다. 긴급 반영 시 `python3 -m app.cli sync-config`를 실행해야 한다.
+  → 배치는 Neon이 아니라 로컬 스냅샷(`data/cache/config_snapshot.json`)을 읽는다. 긴급 반영 시 `python3 -m app.cli sync-config`(또는 원격 버킷 발행 후 `sync-config --from-bucket`)을 실행해야 한다.
 - **`api_mst` 저장 시 `Extra inputs are not permitted` (422)**
   → `spec_json.engine`은 `extra="forbid"` 엄격 검증이다. 오타가 있거나 커스텀 운영 메타를 넣고 싶다면 `spec_json.ext` 아래에 넣어야 한다.
 - **같은 날 `run-job`을 다시 돌렸는데 `partitions_skipped`만 올라가고 수집이 안 된다**
-  → `sink.is_repeated=false` 잡은 당일 로컬 원장(`data/logs/ledger/job_log_YYYYMMDD.ndjson`)에 `SUCCESS` 기록이 있으면 멱등성으로 자동 스킵한다. 강제 재수집이 필요하면 해당 날짜 원장에서 해당 잡 라인을 정리하거나 다른 `--date`를 지정한다.
+  → `execution.is_repeated=false` 잡은 당일 로컬 원장(`data/logs/ledger/job_log_YYYYMMDD.ndjson`)에 `SUCCESS` 기록이 있으면 멱등성으로 자동 스킵한다. 강제 재수집이 필요하면 해당 날짜 원장에서 해당 잡 라인을 정리하거나 다른 `--date`를 지정한다.
 - **URL에 `:DATE`가 그대로 나가서 400 오류가 난다**
   → `api_job.params_json`의 키 이름(대소문자 정확히 일치)과 `request.url`의 `:KEY`가 어긋났을 때 발생한다. `dry-run`으로 즉시 확인한다.
 - **`restricted env var ... cannot be referenced in ApiSpec`**
@@ -857,13 +890,14 @@ SELECT hist_id, api_id, action, changed_by,
  LIMIT 10;
 
 -- 5) 멀티 버킷(R2 포함) 타깃으로 설정된 API / ETL 목록
-SELECT api_id, spec_json->'engine'->'sink'->'targets' AS targets
-  FROM api_mst
- WHERE spec_json->'engine'->'sink'->'targets' ? 'r2';
+SELECT api_id, out_elem->>'target_name' AS target_name, out_elem->'target_buckets' AS target_buckets
+  FROM api_mst,
+       LATERAL jsonb_array_elements(spec_json->'engine'->'outputs') AS out_elem
+ WHERE out_elem->'target_buckets' ? 'r2';
 
-SELECT job_id, output_layer, target_name, targets
+SELECT job_id, output_layer, target_name, target_buckets
   FROM etl_job
- WHERE 'r2' = ANY(targets);
+ WHERE 'r2' = ANY(target_buckets);
 ```
 
 ### DuckDB (버킷 Parquet 데이터 점검 — DBeaver 등)

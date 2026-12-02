@@ -48,24 +48,57 @@ INSERT INTO duckdb_view (view_name, sql_text, fallback_sql, is_active, note) VAL
     NULL, TRUE, 'KOSPI200 일자별 ATM / 만기일 파생 스냅샷'
 ),
 (
+    'mst_code',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/mst_code.parquet')$$,
+    $$SELECT CAST(NULL AS VARCHAR) AS code_group, CAST(NULL AS VARCHAR) AS code, CAST(NULL AS VARCHAR) AS code_nm, CAST(NULL AS VARCHAR) AS parent_code, CAST(NULL AS INTEGER) AS sort_order, CAST(NULL AS VARCHAR) AS description, CAST(NULL AS TIMESTAMP) AS updated_at WHERE FALSE$$,
+    TRUE, '공통 코드 마스터 스냅샷 (REFRESH_REF_MST_CODE)'
+),
+(
     'user_etf',
     $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_etf.parquet')$$,
     NULL, TRUE, '수기 ETF 보정 테이블 미러'
 ),
 (
+    'user_code',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_code.parquet')$$,
+    $$SELECT CAST(NULL AS VARCHAR) AS code_group, CAST(NULL AS VARCHAR) AS code, CAST(NULL AS VARCHAR) AS code_nm, CAST(NULL AS VARCHAR) AS parent_code, CAST(NULL AS INTEGER) AS sort_order, CAST(NULL AS VARCHAR) AS description, CAST(NULL AS TIMESTAMP) AS updated_at WHERE FALSE$$,
+    TRUE, '수기 공통 코드 테이블 미러'
+),
+(
+    'user_code_map',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_code_map.parquet')$$,
+    $$SELECT CAST(NULL AS VARCHAR) AS table_name, CAST(NULL AS VARCHAR) AS column_name, CAST(NULL AS VARCHAR) AS code_value, CAST(NULL AS VARCHAR) AS code_group, CAST(NULL AS VARCHAR) AS code, CAST(NULL AS VARCHAR) AS note, CAST(NULL AS TIMESTAMP) AS updated_at WHERE FALSE$$,
+    TRUE, '수기 코드 매핑 테이블 미러'
+),
+(
+    'user_krx_index',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_krx_index.parquet')$$,
+    NULL, TRUE, '수기 KRX 지수 마스터 미러'
+),
+(
+    'user_index',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_index.parquet')$$,
+    NULL, TRUE, '수기 지수 마스터 미러'
+),
+(
+    'user_fuopt_info',
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_fuopt_info.parquet')$$,
+    NULL, TRUE, '수기 파생상품 메타 정보 미러'
+),
+(
     'krx_index_mst',
-    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/krx_index_mst.parquet')$$,
-    NULL, TRUE, 'KRX 지수 마스터 미러'
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_krx_index.parquet')$$,
+    NULL, TRUE, 'KRX 지수 마스터 별칭 뷰 (user_krx_index 미러)'
 ),
 (
     'mst_index',
-    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/mst_index.parquet')$$,
-    NULL, TRUE, '지수 마스터 미러'
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_index.parquet')$$,
+    NULL, TRUE, '지수 마스터 별칭 뷰 (user_index 미러)'
 ),
 (
     'meta_fuopt_info',
-    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/meta_fuopt_info.parquet')$$,
-    NULL, TRUE, '파생상품 메타 정보 미러'
+    $$SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_fuopt_info.parquet')$$,
+    NULL, TRUE, '파생상품 메타 정보 별칭 뷰 (user_fuopt_info 미러)'
 ),
 (
     'ksd_bond_no_detail',

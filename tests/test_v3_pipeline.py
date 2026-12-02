@@ -111,12 +111,14 @@ class TestV3Spec(unittest.TestCase):
             "engine": {
                 "request": {"method": "GET", "url": "https://example.com/api"},
                 "pagination": {"mode": "cursor", "param": "HHMM", "from": "output2[].stck_cntg_hour"},
-                "sink": {"target_name": "ace_etf_pdf", "targets": ["oci", "r2"]},
+                "outputs": [
+                    {"selector": "data", "target_name": "ace_etf_pdf", "target_buckets": ["oci", "r2"]}
+                ],
             },
             "ext": {"owner": "etf_ops", "retention_days": 365, "custom_flag": True},
         })
-        self.assertEqual(spec.engine.sink.prefix, "v3")
-        self.assertEqual(spec.engine.sink.targets, ["oci", "r2"])
+        self.assertEqual(spec.engine.outputs[0].target_buckets, ["oci", "r2"])
+        self.assertEqual(spec.engine.outputs[0].layer, "raw_clean")
         self.assertEqual(spec.ext["owner"], "etf_ops")
 
         with self.assertRaises(ValidationError):
@@ -127,12 +129,40 @@ class TestV3Spec(unittest.TestCase):
                 }
             })
 
-    def test_snapshot_column_requires_repeated(self):
+    def test_cross_field_validators_in_api_spec(self):
+        # snapshot_column requires execution.is_repeated=True
         with self.assertRaises(ValidationError):
             ApiSpec.model_validate({
                 "engine": {
                     "request": {"url": "https://example.com"},
-                    "sink": {"target_name": "x", "snapshot_column": "snap_at", "is_repeated": False},
+                    "execution": {"is_repeated": False},
+                    "outputs": [{"target_name": "x", "snapshot_column": "snap_at"}],
+                }
+            })
+        # payload_type='json' requires payload_json
+        with self.assertRaises(ValidationError):
+            ApiSpec.model_validate({
+                "engine": {
+                    "request": {"url": "https://example.com", "payload_type": "json"},
+                }
+            })
+        # response_type='html_block' requires parse.blocks
+        with self.assertRaises(ValidationError):
+            ApiSpec.model_validate({
+                "engine": {
+                    "request": {"url": "https://example.com"},
+                    "response": {"response_type": "html_block", "parse": {}},
+                }
+            })
+        # duplicate (layer, target_name) in outputs[] rejected
+        with self.assertRaises(ValidationError):
+            ApiSpec.model_validate({
+                "engine": {
+                    "request": {"url": "https://example.com"},
+                    "outputs": [
+                        {"selector": "a", "target_name": "dup_tbl"},
+                        {"selector": "b", "target_name": "dup_tbl"},
+                    ],
                 }
             })
 
@@ -145,10 +175,21 @@ class TestV3Spec(unittest.TestCase):
             sql="SELECT 1",
             output_layer="monthly",
             target_name="kis_futopt_chart",
-            targets=["oci", "r2"],
+            target_buckets=["oci", "r2"],
         )
         self.assertEqual(job.prefix, "v3")
+        self.assertEqual(job.target_buckets, ["oci", "r2"])
         self.assertEqual(job.memory_limit, "1GB")
+
+        mart_job = DuckDBJobSpec(
+            job_id="build_etf_mart",
+            sql="SELECT 1",
+            output_layer="mart",
+            target_name="etf_nav_gap",
+            target_buckets=["oci"],
+        )
+        self.assertEqual(mart_job.output_layer, "mart")
+
         with self.assertRaises(ValidationError):
             DuckDBJobSpec(
                 job_id="bad_target",
@@ -350,12 +391,12 @@ class TestV2ToV3MigrationConverters(unittest.TestCase):
             "note": "ACE PDF",
         }
         v3_api = convert_api_mst_row(v2_api)
-        self.assertEqual(v3_api["sink_type"], "PARQUET")
-        self.assertEqual(v3_api["spec_json"]["engine"]["sink"]["prefix"], "v3")
-        self.assertEqual(v3_api["spec_json"]["engine"]["sink"]["targets"], ["oci"])
-        self.assertEqual(v3_api["spec_json"]["engine"]["sink"]["target_name"], "ace_etf_pdf")
-        self.assertEqual(v3_api["spec_json"]["engine"]["contract"]["empty_policy"], "keep_previous")
-        self.assertEqual(v3_api["spec_json"]["engine"]["cleanse"]["rules"]["std_dt"], ["digits_only"])
+        self.assertEqual(v3_api["output_type"], "PARQUET")
+        out0 = v3_api["spec_json"]["engine"]["outputs"][0]
+        self.assertEqual(out0["target_buckets"], ["oci"])
+        self.assertEqual(out0["target_name"], "ace_etf_pdf")
+        self.assertEqual(out0["validation"]["empty_policy"], "keep_previous")
+        self.assertEqual(out0["cleanse"]["rules"]["std_dt"], ["digits_only"])
 
         v2_builder = {
             "build_id": "ACE_ETF_PDF_DAILY",
@@ -402,11 +443,14 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
         spec = ApiSpec.model_validate({
             "engine": {
                 "request": {"url": "https://example.com"},
-                "extract": {
-                    "response_type": "json",
-                    "selector": "data.items",
-                    "merge_fields": {"meta.dt": "std_dt"},
-                },
+                "response": {"response_type": "json"},
+                "outputs": [
+                    {
+                        "selector": "data.items",
+                        "target_name": "items",
+                        "merge_fields": {"meta.dt": "std_dt"},
+                    }
+                ],
             }
         })
         resp = httpx.Response(200, json={"meta": {"dt": "20261127"}, "data": {"items": [{"code": "A"}]}})
@@ -472,14 +516,17 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
                 "SAMPLE_API": {
                     "api_id": "SAMPLE_API",
                     "protocol": "HTTP",
+                    "output_type": "PARQUET",
                     "spec_json": {
                         "engine": {
                             "request": {"url": "https://example.com?dt=:STD_DT"},
-                            "sink": {
-                                "target_name": "sample_tbl",
-                                "job_key_params": ["STD_DT"],
-                                "row_stamp": {"STD_DT": "std_dt"},
-                            },
+                            "execution": {"job_key_params": ["STD_DT"]},
+                            "outputs": [
+                                {
+                                    "target_name": "sample_tbl",
+                                    "row_stamp": {"STD_DT": "std_dt"},
+                                }
+                            ],
                         }
                     },
                 }
@@ -503,7 +550,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
                     "is_active": True,
                     "output_layer": "snapshot",
                     "target_name": "sample_ref",
-                    "targets": ["oci"],
+                    "target_buckets": ["oci"],
                     "memory_limit": "512MB",
                     "threads": 2,
                     "min_rows": 1,
@@ -515,7 +562,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
 
         def _fake_collect(api_id, spec, params, **kw):
             seen_params.append(dict(params))
-            return [{"isin": "KR1"}]
+            return {"sample_tbl": [{"isin": "KR1"}]}
 
         fake_pub = ParquetWriteResult(
             object_key="v3/raw_clean/sample_tbl/dt=20261125/batch.parquet",
@@ -525,7 +572,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td:
             ledger = LocalRunLedger("20261125", base_dir=Path(td))
-            with mock.patch("app.pipeline.executor.collect_http_records", side_effect=_fake_collect), \
+            with mock.patch("app.pipeline.executor.collect_http_outputs", side_effect=_fake_collect), \
                  mock.patch("app.pipeline.executor.publish_parquet_batch", return_value=fake_pub):
                 res = execute_api_job(snap, "SAMPLE_JOB", target_date="20261125", ledger=ledger)
             self.assertEqual(seen_params, [{"STD_DT": "20261125"}])
@@ -551,10 +598,11 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
                 "A1": {
                     "api_id": "A1",
                     "protocol": "HTTP",
+                    "output_type": "PARQUET",
                     "spec_json": {
                         "engine": {
                             "request": {"url": "https://example.com"},
-                            "sink": {"target_name": "a1"},
+                            "outputs": [{"target_name": "a1"}],
                         }
                     },
                 }
@@ -578,7 +626,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
                     "is_active": True,
                     "output_layer": "snapshot",
                     "target_name": "a1_ref",
-                    "targets": ["oci"],
+                    "target_buckets": ["oci"],
                     "memory_limit": "512MB",
                     "threads": 2,
                     "min_rows": 1,
@@ -601,7 +649,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td:
             ledger = LocalRunLedger("20261127", base_dir=Path(td))
-            with mock.patch("app.pipeline.executor.collect_http_records", return_value=[{"x": 1}]), \
+            with mock.patch("app.pipeline.executor.collect_http_outputs", return_value={"a1": [{"x": 1}]}), \
                  mock.patch("app.pipeline.executor.publish_parquet_batch", return_value=fake_pub), \
                  mock.patch("app.pipeline.executor.bucket_name", return_value="bkt"), \
                  mock.patch("app.pipeline.executor.run_duckdb_job", return_value=fake_etl):
@@ -804,23 +852,25 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
             with mock.patch("app.ingest.http_fetcher.get_session_token", side_effect=lambda k: get_session_token(k, path=store)):
                 self.assertEqual(resolve_secret_placeholders("Bearer ${KIS_ACCESS_TOKEN}"), "Bearer tok-123")
 
-            # Multi-selector + persist_env end-to-end via execute_api_job
+            # Multi-output + persist_env end-to-end via execute_api_job
             snap = DailyConfigSnapshot(
                 generated_at="2026-11-27T06:30:00+09:00",
                 apis={
                     "KIS_ETF_PDF": {
                         "api_id": "KIS_ETF_PDF",
                         "protocol": "HTTP",
+                        "output_type": "PARQUET",
                         "spec_json": {
                             "engine": {
                                 "request": {"url": "https://example.com/etf"},
-                                "extract": {
+                                "response": {
                                     "response_type": "json",
-                                    "selector": "output1",
-                                    "extra_selectors": {"output2": "kis_etf_pdf"},
-                                    "persist_env": {"next_tok": "KIS_TEST_TOKEN"},
+                                    "persist_env": {"output1.next_tok": "KIS_TEST_TOKEN"},
                                 },
-                                "sink": {"target_name": "kis_etf"},
+                                "outputs": [
+                                    {"selector": "output1", "target_name": "kis_etf"},
+                                    {"selector": "output2", "target_name": "kis_etf_pdf"},
+                                ],
                             }
                         },
                     }
@@ -854,12 +904,11 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
             ledger = LocalRunLedger("20261127", base_dir=Path(td) / "ledger")
             with mock.patch("app.ingest.http_fetcher.fetch_once", return_value=fake_resp), \
                  mock.patch("app.pipeline.executor.publish_parquet_batch", side_effect=_fake_pub), \
-                 mock.patch("app.pipeline.executor.save_session_tokens", side_effect=lambda u: save_session_tokens(u, path=store)):
+                 mock.patch("app.ingest.http_fetcher.save_session_tokens", side_effect=lambda u: save_session_tokens(u, path=store)):
                 res = execute_api_job(snap, "KIS_ETF_PDF_JOB", target_date="20261127", ledger=ledger)
 
             self.assertEqual(published_targets, [("kis_etf", 1), ("kis_etf_pdf", 2)])
-            self.assertIn("kis_etf_pdf", res["extra_uris"])
-            self.assertEqual(res["persisted_tokens"], ["KIS_TEST_TOKEN"])
+            self.assertIn("kis_etf_pdf", res["output_uris"])
             self.assertEqual(get_session_token("KIS_TEST_TOKEN", path=store), "fresh-tok")
 
     def test_v2_converter_multi_selector_and_duckdb_axis_sql(self):
@@ -878,12 +927,12 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
             "is_repeated": False,
         }
         v3_chart = convert_api_mst_row(v2_chart)
-        self.assertEqual(v3_chart["spec_json"]["engine"]["extract"]["selector"], "output2")
-        self.assertEqual(
-            v3_chart["spec_json"]["engine"]["extract"]["extra_selectors"],
-            {"output1": "kis_futopt_chart_meta"},
-        )
-        self.assertEqual(v3_chart["spec_json"]["engine"]["sink"]["target_name"], "kis_futopt_chart")
+        outs = v3_chart["spec_json"]["engine"]["outputs"]
+        self.assertEqual(len(outs), 2)
+        self.assertEqual(outs[0]["selector"], "output2")
+        self.assertEqual(outs[0]["target_name"], "kis_futopt_chart")
+        self.assertEqual(outs[1]["selector"], "output1")
+        self.assertEqual(outs[1]["target_name"], "kis_futopt_chart_meta")
 
         self.assertIn(
             "VALUES ('KRDRVFUK2I'), ('KRDRVOPK2I')",
@@ -919,7 +968,8 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
         with mock.patch("app.storage.binary_sink.upload_bytes_to_targets", side_effect=_fake_upload):
             recs, last_uris = publish_binary_payload(
                 zip_bytes,
-                staging={"group": "dart_docs", "name": ":RCEPT_NO.zip", "unzip": True},
+                target_name="dart_docs",
+                staging={"name": ":RCEPT_NO.zip", "unzip": True},
                 params={"RCEPT_NO": "2026112700001"},
             )
         self.assertEqual([r["object_key"] for r in recs], [
@@ -928,24 +978,26 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
         ])
         self.assertEqual(last_uris, {"oci": "s3://bkt/v3/binary/dart_docs/doc2.xml"})
 
-        # End-to-end BINARY execute_api_job
+        # End-to-end FILE execute_api_job
         snap = DailyConfigSnapshot(
             generated_at="2026-11-27T06:30:00+09:00",
             apis={
                 "DART_DOCUMENT": {
                     "api_id": "DART_DOCUMENT",
                     "protocol": "HTTP",
-                    "sink_type": "BINARY",
+                    "output_type": "FILE",
                     "spec_json": {
                         "engine": {
                             "request": {"url": "https://opendart.fss.or.kr/api/document.xml?rcept_no=:RCEPT_NO"},
-                            "extract": {"response_type": "binary"},
-                            "sink": {
-                                "target_name": "dart_document",
-                                "layer": "binary",
-                                "job_key_params": ["RCEPT_NO"],
-                                "staging": {"group": "dart_docs", "name": ":RCEPT_NO.zip", "unzip": True},
-                            },
+                            "response": {"response_type": "binary"},
+                            "execution": {"job_key_params": ["RCEPT_NO"]},
+                            "outputs": [
+                                {
+                                    "target_name": "dart_docs",
+                                    "layer": "binary",
+                                    "staging": {"name": ":RCEPT_NO.zip", "unzip": True},
+                                }
+                            ],
                         }
                     },
                 }
@@ -992,36 +1044,37 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
                 "KRX_DATA_LOGIN": {
                     "api_id": "KRX_DATA_LOGIN",
                     "protocol": "HTTP",
-                    "sink_type": "SESSION",
+                    "output_type": "AUTH",
                     "spec_json": {
                         "engine": {
                             "request": {"method": "POST", "url": "https://data.krx.co.kr/login"},
-                            "extract": {"response_type": "session"},
+                            "response": {"response_type": "session"},
                             "session": {"expect": "CD001"},
+                            "outputs": [],
                         }
                     },
                 },
                 "KRX_ETF_LIST": {
                     "api_id": "KRX_ETF_LIST",
                     "protocol": "HTTP",
-                    "sink_type": "PARQUET",
+                    "output_type": "PARQUET",
                     "spec_json": {
                         "engine": {
                             "request": {"method": "POST", "url": "https://data.krx.co.kr/etf"},
                             "session": {"login": "KRX_DATA_LOGIN", "logged_out": "LOGOUT"},
-                            "sink": {"target_name": "krx_etf_list"},
+                            "outputs": [{"target_name": "krx_etf_list"}],
                         }
                     },
                 },
                 "KRX_ISIN_SRCH": {
                     "api_id": "KRX_ISIN_SRCH",
                     "protocol": "BROWSER",
-                    "sink_type": "PARQUET",
+                    "output_type": "PARQUET",
                     "spec_json": {
                         "engine": {
                             "request": {"url": "https://isin.krx.co.kr/srch"},
-                            "extract": {"response_type": "dom", "parse": {"rows": "tr"}},
-                            "sink": {"target_name": "krx_isin_srch"},
+                            "response": {"response_type": "dom", "parse": {"rows": "tr"}},
+                            "outputs": [{"target_name": "krx_isin_srch"}],
                         }
                     },
                 },
@@ -1053,7 +1106,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
             attempts["n"] += 1
             if attempts["n"] == 1:
                 raise SessionExpired("LOGOUT")
-            return [{"isu_cd": "KR1"}]
+            return {"krx_etf_list": [{"isu_cd": "KR1"}]}
 
         fake_pub = ParquetWriteResult(
             object_key="v3/raw_clean/krx_etf_list/dt=20261127/krx_etf_job.parquet",
@@ -1063,21 +1116,21 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as td:
             ledger = LocalRunLedger("20261127", base_dir=Path(td))
-            with mock.patch("app.pipeline.executor.run_http_session_login") as login_mock, \
-                 mock.patch("app.pipeline.executor.collect_http_records", side_effect=_flaky_collect), \
+            with mock.patch("app.pipeline.executor.run_http_auth", return_value={"cookies": 1, "persisted_tokens": []}) as login_mock, \
+                 mock.patch("app.pipeline.executor.collect_http_outputs", side_effect=_flaky_collect), \
                  mock.patch("app.pipeline.executor.publish_parquet_batch", return_value=fake_pub):
-                # Explicit SESSION job succeeds
+                # Explicit AUTH job succeeds
                 sres = execute_api_job(snap, "KRX_LOGIN_JOB", target_date="20261127", ledger=ledger)
-                self.assertEqual(sres["sink_type"], "SESSION")
+                self.assertEqual(sres["output_type"], "AUTH")
                 # Dependent job recovers from SessionExpired via auto re-login
                 eres = execute_api_job(snap, "KRX_ETF_JOB", target_date="20261127", ledger=ledger)
                 self.assertEqual(eres["rows"], 1)
                 self.assertEqual(login_mock.call_count, 2)
 
-            # 3. BROWSER job dispatches to browser_runner.collect_browser_bundle
+            # 3. BROWSER job dispatches to browser_runner.collect_browser_outputs
             with mock.patch(
-                "app.ingest.browser_runner.collect_browser_bundle",
-                return_value=([{"isin": "KR7069500007"}], {}, []),
+                "app.ingest.browser_runner.collect_browser_outputs",
+                return_value=({"krx_isin_srch": [{"isin": "KR7069500007"}]}, []),
             ) as br_mock, mock.patch("app.pipeline.executor.publish_parquet_batch", return_value=fake_pub):
                 bres = execute_api_job(snap, "KRX_BROWSER_JOB", target_date="20261127", ledger=ledger)
                 self.assertEqual(bres["rows"], 1)
@@ -1211,48 +1264,54 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
                 "KRX_LOGIN": {
                     "api_id": "KRX_LOGIN",
                     "protocol": "HTTP",
-                    "sink_type": "SESSION",
-                    "spec_json": {"engine": {"request": {"url": "https://data.krx.co.kr/login"}}},
+                    "output_type": "AUTH",
+                    "spec_json": {"engine": {"request": {"url": "https://data.krx.co.kr/login"}, "outputs": []}},
                 },
                 "KRX_A": {
                     "api_id": "KRX_A",
                     "protocol": "HTTP",
+                    "output_type": "PARQUET",
                     "spec_json": {
                         "engine": {
                             "request": {"url": "https://data.krx.co.kr/a?id=:ID"},
+                            "execution": {"job_key_params": ["ID"]},
                             "session": {"login": "KRX_LOGIN"},
-                            "sink": {"target_name": "krx_a", "job_key_params": ["ID"]},
+                            "outputs": [{"target_name": "krx_a"}],
                         }
                     },
                 },
                 "KRX_B": {
                     "api_id": "KRX_B",
                     "protocol": "HTTP",
+                    "output_type": "PARQUET",
                     "spec_json": {
                         "engine": {
                             "request": {"url": "https://data.krx.co.kr/b"},
                             "session": {"login": "KRX_LOGIN"},
-                            "sink": {"target_name": "krx_b"},
+                            "outputs": [{"target_name": "krx_b"}],
                         }
                     },
                 },
                 "DEAD_API": {
                     "api_id": "DEAD_API",
                     "protocol": "HTTP",
+                    "output_type": "PARQUET",
                     "spec_json": {
                         "engine": {
                             "request": {"url": "https://dead.example.com/item?id=:ID"},
-                            "sink": {"target_name": "dead_tbl", "job_key_params": ["ID"]},
+                            "execution": {"job_key_params": ["ID"]},
+                            "outputs": [{"target_name": "dead_tbl"}],
                         }
                     },
                 },
                 "GOOD_API": {
                     "api_id": "GOOD_API",
                     "protocol": "HTTP",
+                    "output_type": "PARQUET",
                     "spec_json": {
                         "engine": {
                             "request": {"url": "https://good.example.com/ok"},
-                            "sink": {"target_name": "good_tbl"},
+                            "outputs": [{"target_name": "good_tbl"}],
                         }
                     },
                 },
@@ -1327,16 +1386,16 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
             call_order.append(f"{api_id}:{params.get('ID', '')}")
             if api_id == "KRX_A":
                 if params["ID"] == "P1":
-                    return [{"v": "p1"}]
+                    return {"krx_a": [{"v": "p1"}]}
                 krx_p2_calls["n"] += 1
                 if krx_p2_calls["n"] == 1:
                     raise SourceRefused("blocked", host="data.krx.co.kr")
-                return [{"v": "p2"}]
+                return {"krx_a": [{"v": "p2"}]}
             if api_id == "KRX_B":
-                return [{"v": "b"}]
+                return {"krx_b": [{"v": "b"}]}
             if api_id == "DEAD_API":
                 raise SourceUnavailable("timeout")
-            return [{"v": "good"}]
+            return {"good_tbl": [{"v": "good"}]}
 
         def _fake_duckdb(spec, **kw):
             call_order.append(f"ETL:{spec.job_id}")
@@ -1350,10 +1409,10 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
             with mock.patch("app.pipeline.executor.bucket_name", return_value="bkt"), \
                  mock.patch("app.pipeline.duckdb_runner.is_tmpfs_path", return_value=False), \
                  mock.patch("app.pipeline.executor.register_s3_secrets", return_value=[]), \
-                 mock.patch("app.pipeline.executor.collect_http_records", side_effect=_fake_collect), \
+                 mock.patch("app.pipeline.executor.collect_http_outputs", side_effect=_fake_collect), \
                  mock.patch("app.pipeline.executor.publish_parquet_batch", return_value=fake_pub) as pub_mock, \
                  mock.patch("app.pipeline.executor.run_duckdb_job", side_effect=_fake_duckdb), \
-                 mock.patch("app.pipeline.executor.run_http_session_login") as relogin_mock:
+                 mock.patch("app.pipeline.executor.run_http_auth", return_value={"cookies": 1, "persisted_tokens": []}) as relogin_mock:
                 results = execute_schedule_cycle(
                     snap,
                     "daily_batch2",
@@ -1405,6 +1464,282 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
             self.assertTrue(
                 any(e.job_id == "KRX_JOB1" and e.partition_key == "P2" and e.attempt_no == 2 and e.status == "SUCCESS" for e in entries)
             )
+
+
+class TestPhase4Upgrades(unittest.TestCase):
+    def test_auth_oauth_persist_env_zero_parquet_and_auto_refresh(self):
+        import httpx
+        from app.core.session_store import get_session_token, save_session_tokens
+        from app.errors import SessionExpired
+        from app.pipeline.executor import execute_api_job
+        from app.storage.parquet_sink import ParquetWriteResult
+
+        snap = DailyConfigSnapshot(
+            generated_at="2026-12-03T00:00:00+09:00",
+            apis={
+                "KIS_TOKEN_REFRESH": {
+                    "api_id": "KIS_TOKEN_REFRESH",
+                    "protocol": "HTTP",
+                    "output_type": "AUTH",
+                    "spec_json": {
+                        "engine": {
+                            "request": {
+                                "method": "POST",
+                                "url": "https://openapi.koreainvestment.com/oauth2/tokenP",
+                                "payload_type": "json",
+                                "payload_json": {"grant_type": "client_credentials"},
+                            },
+                            "response": {
+                                "response_type": "json",
+                                "persist_env": {"access_token": "KIS_ACCESS_TOKEN"},
+                            },
+                            "outputs": [],
+                        }
+                    },
+                },
+                "KIS_PRICE": {
+                    "api_id": "KIS_PRICE",
+                    "protocol": "HTTP",
+                    "output_type": "PARQUET",
+                    "spec_json": {
+                        "engine": {
+                            "request": {"url": "https://openapi.koreainvestment.com/price"},
+                            "session": {"login": "KIS_TOKEN_REFRESH", "logged_out": "EGW00123"},
+                            "outputs": [{"selector": "output", "target_name": "kis_price"}],
+                        }
+                    },
+                },
+            },
+            api_jobs={
+                "KIS_TOKEN_JOB": {
+                    "job_id": "KIS_TOKEN_JOB",
+                    "api_id": "KIS_TOKEN_REFRESH",
+                    "is_active": True,
+                    "params_json": {},
+                },
+                "KIS_PRICE_JOB": {
+                    "job_id": "KIS_PRICE_JOB",
+                    "api_id": "KIS_PRICE",
+                    "is_active": True,
+                    "params_json": {},
+                },
+            },
+        )
+        token_resp = httpx.Response(
+            200,
+            json={"access_token": "secret-oauth-jwt-xyz", "token_type": "Bearer"},
+            request=httpx.Request("POST", "https://openapi.koreainvestment.com/oauth2/tokenP"),
+        )
+        attempts = {"n": 0}
+
+        def _price_collect(api_id, spec, params, **kw):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise SessionExpired("EGW00123")
+            return {"kis_price": [{"prpr": "350.0"}]}
+
+        fake_pub = ParquetWriteResult("v3/raw_clean/kis_price/dt=20261203/a.parquet", 1, 10, {"oci": "s3://b/a"})
+        with tempfile.TemporaryDirectory() as td:
+            store = Path(td) / "session_store.json"
+            ledger = LocalRunLedger("20261203", base_dir=Path(td) / "ledger")
+            with mock.patch("httpx.Client.request", return_value=token_resp), \
+                 mock.patch("app.ingest.http_fetcher.save_session_tokens", side_effect=lambda u: save_session_tokens(u, path=store)), \
+                 mock.patch("app.pipeline.executor.publish_parquet_batch", return_value=fake_pub) as pub_mock:
+                res = execute_api_job(snap, "KIS_TOKEN_JOB", target_date="20261203", ledger=ledger)
+                self.assertEqual(res["output_type"], "AUTH")
+                self.assertEqual(res["persisted_tokens"], ["KIS_ACCESS_TOKEN"])
+                self.assertEqual(get_session_token("KIS_ACCESS_TOKEN", path=store), "secret-oauth-jwt-xyz")
+                # Security guarantee: OAuth token MUST NEVER be published to bucket Parquet
+                pub_mock.assert_not_called()
+
+            # Dependent API hits SessionExpired -> auto-refreshes OAuth token once and succeeds
+            with mock.patch("httpx.Client.request", return_value=token_resp), \
+                 mock.patch("app.ingest.http_fetcher.save_session_tokens", side_effect=lambda u: save_session_tokens(u, path=store)), \
+                 mock.patch("app.pipeline.executor.collect_http_outputs", side_effect=_price_collect), \
+                 mock.patch("app.pipeline.executor.publish_parquet_batch", return_value=fake_pub) as pub_mock:
+                pres = execute_api_job(snap, "KIS_PRICE_JOB", target_date="20261203", ledger=ledger)
+                self.assertEqual(pres["rows"], 1)
+                self.assertEqual(attempts["n"], 2)
+                pub_mock.assert_called_once()
+
+    def test_outputs_all_or_nothing_validation_blocks_partial_upload(self):
+        from app.pipeline.executor import execute_api_job
+
+        snap = DailyConfigSnapshot(
+            generated_at="2026-12-03T00:00:00+09:00",
+            apis={
+                "MULTI_API": {
+                    "api_id": "MULTI_API",
+                    "protocol": "HTTP",
+                    "output_type": "PARQUET",
+                    "spec_json": {
+                        "engine": {
+                            "request": {"url": "https://example.com/multi"},
+                            "outputs": [
+                                {
+                                    "selector": "output1",
+                                    "target_name": "out_ok",
+                                    "validation": {"min_rows": 1},
+                                },
+                                {
+                                    "selector": "output2",
+                                    "target_name": "out_fail",
+                                    "validation": {"min_rows": 1, "not_null_fields": ["code"]},
+                                },
+                            ],
+                        }
+                    },
+                }
+            },
+            api_jobs={
+                "MULTI_JOB": {
+                    "job_id": "MULTI_JOB",
+                    "api_id": "MULTI_API",
+                    "is_active": True,
+                    "params_json": {},
+                }
+            },
+        )
+        with tempfile.TemporaryDirectory() as td:
+            ledger = LocalRunLedger("20261203", base_dir=Path(td))
+            with mock.patch(
+                "app.pipeline.executor.collect_http_outputs",
+                return_value={"out_ok": [{"x": 1}], "out_fail": [{"code": None}]},
+            ), mock.patch("app.pipeline.executor.publish_parquet_batch") as pub_mock:
+                res = execute_api_job(snap, "MULTI_JOB", target_date="20261203", ledger=ledger)
+            self.assertEqual(res["partitions_failed"], 1)
+            # Neither out_ok nor out_fail may be uploaded when ANY output fails validation
+            pub_mock.assert_not_called()
+
+    def test_response_encoding_and_pacing_max_retries(self):
+        import httpx
+        from app.ingest.http_fetcher import fetch_once, parse_response
+
+        # 1. Explicit EUC-KR decoding
+        html_bytes = "<table><tr><th>종목명</th></tr><tr><td>국고채</td></tr></table>".encode("euc-kr")
+        resp = httpx.Response(200, content=html_bytes, headers={"content-type": "text/html"})
+        spec = ApiSpec.model_validate({
+            "engine": {
+                "request": {"url": "https://example.com/bond"},
+                "response": {"response_type": "html_table", "encoding": "euc-kr", "parse": {"has_header": True}},
+                "outputs": [{"selector": "table", "target_name": "bond_tbl"}],
+            }
+        })
+        rows = parse_response(resp, spec)
+        self.assertEqual(rows, [{"종목명": "국고채"}])
+
+        # 2. pacing.max_retries retries transient TimeoutException before succeeding
+        retry_spec = ApiSpec.model_validate({
+            "engine": {
+                "request": {"url": "https://example.com/flaky"},
+                "pacing": {"max_retries": 3, "timeout_sec": 5.0},
+                "outputs": [{"target_name": "flaky_tbl"}],
+            }
+        })
+        calls = {"n": 0}
+
+        def _fake_request(*args, **kwargs):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise httpx.ReadTimeout("slow")
+            return httpx.Response(200, json=[{"ok": True}], request=httpx.Request("GET", "https://example.com/flaky"))
+
+        with mock.patch("httpx.Client.request", side_effect=_fake_request), \
+             mock.patch("app.ingest.http_fetcher.time.sleep"):
+            r = fetch_once("FLAKY_API", retry_spec, {}, host_policies={})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(calls["n"], 3)
+
+    def test_mart_layer_etag_bucket_snapshot_and_phase4_migrator(self):
+        import io
+        from app.core.neon_sync import publish_snapshot_to_bucket, pull_snapshot_from_bucket
+        from app.storage.object_storage import resolve_etl_object_key
+        from scripts.migrate_v3_phase4 import resolve_new_output_type, transform_spec_json_v4
+
+        self.assertEqual(resolve_etl_object_key("mart", "etf_nav_gap"), "v3/mart/etf_nav_gap.parquet")
+
+        # Bucket snapshot publish + ETag pull (skip download on match, download on ETag change)
+        with tempfile.TemporaryDirectory() as td:
+            local = Path(td) / "config_snapshot.json"
+            snap = DailyConfigSnapshot(generated_at="2026-12-03T06:30:00+09:00", apis={"A": {"output_type": "PARQUET"}})
+            snap.save(local)
+            store_bytes = {"body": local.read_bytes(), "etag": '"etag-v1"'}
+
+            fake_client = mock.MagicMock()
+            fake_client.put_object.side_effect = lambda **kw: {"ETag": store_bytes["etag"]}
+            fake_client.head_object.side_effect = lambda **kw: {"ETag": store_bytes["etag"]}
+            fake_client.get_object.side_effect = lambda **kw: {
+                "ETag": store_bytes["etag"],
+                "Body": io.BytesIO(store_bytes["body"]),
+            }
+            fake_cfg = mock.MagicMock(bucket="oci-bkt")
+
+            with mock.patch("app.core.neon_sync.get_target_config", return_value=fake_cfg), \
+                 mock.patch("app.core.neon_sync.get_client", return_value=fake_client):
+                uri, etag = publish_snapshot_to_bucket(local)
+                self.assertEqual(uri, "s3://oci-bkt/v3/meta/config_snapshot.json")
+                self.assertEqual(etag, "etag-v1")
+
+                # Same ETag -> updated=False and get_object NOT called
+                _, _, updated1 = pull_snapshot_from_bucket(local)
+                self.assertFalse(updated1)
+                fake_client.get_object.assert_not_called()
+
+                # Remote ETag changed -> updated=True and get_object called once
+                store_bytes["etag"] = '"etag-v2"'
+                _, _, updated2 = pull_snapshot_from_bucket(local)
+                self.assertTrue(updated2)
+                fake_client.get_object.assert_called_once()
+
+        # Phase 4 spec_json migrator converts KIS_TOKEN_REFRESH -> AUTH (outputs=[]) and multi-selector -> outputs[0,1]
+        kis_tok_old = {
+            "engine": {
+                "request": {"method": "POST", "url": "https://openapi.koreainvestment.com/oauth2/tokenP"},
+                "extract": {"response_type": "json", "persist_env": {"access_token": "KIS_ACCESS_TOKEN"}},
+                "sink": {"target_name": "kis_token_refresh", "targets": ["oci"]},
+            },
+            "ext": {"migrated_from": "v2", "v2_record_map": {".": "api_rst"}},
+        }
+        tok_type = resolve_new_output_type("KIS_TOKEN_REFRESH", "PARQUET", kis_tok_old)
+        self.assertEqual(tok_type, "AUTH")
+        tok_new = transform_spec_json_v4("KIS_TOKEN_REFRESH", tok_type, kis_tok_old)
+        self.assertEqual(tok_new["engine"]["outputs"], [])
+        self.assertEqual(tok_new["engine"]["response"]["persist_env"], {"access_token": "KIS_ACCESS_TOKEN"})
+        self.assertNotIn("v2_record_map", tok_new["ext"])
+
+    def test_view_sync_discovery_unified_views_and_dbeaver_sql(self):
+        from app.pipeline.view_sync import build_views_from_keys, render_dbeaver_views_sql
+
+        keys = [
+            "v3/snapshot/mst_bond.parquet",
+            "v3/snapshot/user_code.parquet",
+            "v3/mart/etf_nav_gap.parquet",
+            "v3/daily/kis_futopt_chart/ym=202612/dt=20261202/20261202.parquet",
+            "v3/monthly/kis_futopt_chart/ym=202611/202611.parquet",
+            "v3/daily/krx_opt_daily/ym=202612/dt=20261202/20261202.parquet",
+            "v3/monthly/krx_opt_daily/ym=202611/202611.parquet",
+            "v3/daily/ace_etf_pdf/ym=202612/dt=20261202/20261202.parquet",
+            "v3/raw_clean/ignored/dt=20261202/a.parquet",
+        ]
+        views = build_views_from_keys(keys, prefix="v3")
+        by_name = {v.view_name: v for v in views}
+        self.assertIn("mst_bond", by_name)
+        self.assertIn("user_code", by_name)
+        self.assertIn("mart_etf_nav_gap", by_name)
+        self.assertIn("v_kis_futopt_chart_daily", by_name)
+        self.assertIn("v_kis_futopt_chart_monthly", by_name)
+        self.assertIn("v_kis_futopt_chart_all", by_name)
+        self.assertIn("v_krx_opt_daily", by_name)
+        self.assertIn("v_krx_opt_monthly", by_name)
+        self.assertIn("v_krx_opt_all", by_name)
+        self.assertIn("v_ace_etf_pdf_daily", by_name)
+        self.assertNotIn("v_ace_etf_pdf_all", by_name)  # daily only, no monthly
+        self.assertIn("UNION ALL", by_name["v_kis_futopt_chart_all"].sql_text)
+
+        sql_doc = render_dbeaver_views_sql(views, bucket="my-bkt")
+        self.assertIn("CREATE OR REPLACE VIEW mart_etf_nav_gap AS", sql_doc)
+        self.assertIn("s3://my-bkt/v3/mart/etf_nav_gap.parquet", sql_doc)
+        self.assertIn("CREATE OR REPLACE VIEW v_kis_futopt_chart_all AS", sql_doc)
 
 
 if __name__ == "__main__":

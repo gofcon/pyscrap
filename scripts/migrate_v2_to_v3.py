@@ -54,21 +54,26 @@ _ETF_PDF_DATE_APIS = frozenset({
     "KIWOOM_ETF_PDF", "TIME_ETF_PDF", "SOL_ETF_PDF", "PLUS_ETF_PDF",
 })
 
-# Hand-maintained tables copied 1:1 from Oracle v2 -> Neon public schema
-MANUAL_TABLES: dict[str, tuple[list[str], list[str]]] = {
+# Hand-maintained tables copied from Oracle v2 -> Neon public schema (user_* unified naming)
+# Key = Neon target table name, value = (oracle_source_table, columns, pk_columns)
+MANUAL_TABLES: dict[str, tuple[str, list[str], list[str]]] = {
     "user_etf": (
+        "user_etf",
         ["isu_cd", "amc", "amc_etf_cd", "description", "updated_at"],
         ["isu_cd"],
     ),
-    "mst_code": (
+    "user_code": (
+        "mst_code",
         ["code_group", "code", "code_nm", "parent_code", "sort_order", "description", "updated_at"],
         ["code_group", "code"],
     ),
     "user_code_map": (
+        "user_code_map",
         ["table_name", "column_name", "code_value", "code_group", "code", "note", "updated_at"],
         ["table_name", "column_name", "code_value"],
     ),
-    "krx_index_mst": (
+    "user_krx_index": (
+        "krx_index_mst",
         [
             "ind_tp_cd", "idx_ind_cd", "idx_nm", "idx_eng_nm", "mid_clss_cd",
             "bas_tm", "annc_tm", "bas_idx", "calc_cycle", "calc_tm",
@@ -76,14 +81,16 @@ MANUAL_TABLES: dict[str, tuple[list[str], list[str]]] = {
         ],
         ["ind_tp_cd", "idx_ind_cd"],
     ),
-    "mst_index": (
+    "user_index": (
+        "mst_index",
         [
             "mv_id", "idx_nm", "idx_eng_nm", "bas_tm", "annc_tm",
             "bas_idx", "kis_short_cd", "description", "updated_at",
         ],
         ["mv_id"],
     ),
-    "meta_fuopt_info": (
+    "user_fuopt_info": (
+        "meta_fuopt_info",
         [
             "prod_type", "ul_code", "ul_nm", "krx_idx_nm", "mv_id",
             "cont_mult", "code_key", "exp_dow", "exp_week",
@@ -165,45 +172,36 @@ def convert_api_mst_row(row: dict[str, Any]) -> dict[str, Any]:
     is_repeated = bool(row.get("is_repeated"))
     snapshot_col = row.get("snapshot_column")
 
-    # Determine sink_type & primary selector/target
-    if response_type == "session":
-        sink_type = "SESSION"
+    # Determine output_type:
+    # - session response OR OAuth persist_env-only token refresh -> AUTH (0 bucket outputs)
+    # - binary response -> FILE
+    # - otherwise -> PARQUET
+    if response_type == "session" or (persist_env and api_id.upper().startswith("KIS_TOKEN_REFRESH")):
+        output_type = "AUTH"
     elif response_type == "binary":
-        sink_type = "BINARY"
+        output_type = "FILE"
     else:
-        sink_type = "PARQUET"
+        output_type = "PARQUET"
 
-    # Multi-selector priority: prefer the first non-'api_rst' typed table as primary
-    # (e.g. KIS_FUTOPT_CHART {'output1': 'api_rst', 'output2': 'kis_futopt_chart'} -> primary='output2')
-    # so cursor pagination iterates over the primary series while secondary selectors
-    # land in extract.extra_selectors.
-    primary_selector = "."
-    primary_table = api_id.lower()
-    extra_selectors: dict[str, str] = {}
+    # Multi-selector ordering: prefer non-'api_rst' typed table first
+    # (e.g. KIS_FUTOPT_CHART {'output1': 'api_rst', 'output2': 'kis_futopt_chart'} -> output2 first)
+    ordered_selectors: list[tuple[str, str]] = []
     if record_map:
-        named = [(sel, tbl) for sel, tbl in record_map.items() if str(tbl) != "api_rst"]
+        named = [(sel, str(tbl)) for sel, tbl in record_map.items() if str(tbl) != "api_rst"]
+        unnamed = [(sel, str(tbl)) for sel, tbl in record_map.items() if str(tbl) == "api_rst"]
         if named:
-            primary_selector, primary_table = named[0][0], str(named[0][1])
+            ordered_selectors.extend(named)
+            for idx, (sel, _) in enumerate(unnamed):
+                suffix = "_meta" if idx == 0 else f"_meta_{idx + 1}"
+                ordered_selectors.append((sel, f"{api_id.lower()}{suffix}"))
         else:
-            primary_selector, primary_table = next(iter(record_map.items()))
-            primary_table = str(primary_table)
-        for sel, tbl in record_map.items():
-            if sel == primary_selector:
-                continue
-            tbl_str = str(tbl)
-            extra_target = f"{api_id.lower()}_meta" if tbl_str == "api_rst" else tbl_str
-            extra_selectors[sel] = extra_target
-    target_name = api_id.lower() if primary_table == "api_rst" else primary_table
+            for idx, (sel, _) in enumerate(unnamed):
+                tgt = api_id.lower() if idx == 0 else f"{api_id.lower()}_meta_{idx}"
+                ordered_selectors.append((sel, tgt))
+    else:
+        ordered_selectors.append((".", api_id.lower()))
 
-    # Derive v3 mechanical cleanse rules from v2 model conventions
-    wildcard_filters: list[str] = ["strip", "blank_to_null"]
-    if primary_table in _MDC_TABLES:
-        wildcard_filters.extend(["dash_to_null", "strip_comma"])
-    rules: dict[str, list[str]] = {"*": wildcard_filters}
-    if api_id in _ETF_PDF_DATE_APIS:
-        rules["std_dt"] = ["digits_only"]
-
-    # Map v2 empty options -> v3 ContractSpec.empty_policy
+    # Map v2 empty options -> v3 ValidationSpec.empty_policy
     if options.get("empty_keeps_previous"):
         empty_policy = "keep_previous"
     elif options.get("empty_is_pending"):
@@ -211,12 +209,54 @@ def convert_api_mst_row(row: dict[str, Any]) -> dict[str, Any]:
     else:
         empty_policy = "succeed"
 
-    # Extract merge_fields for primary selector (if dict-of-dicts)
-    flat_merge: dict[str, str] = {}
-    if isinstance(merge_fields, dict):
-        sub = merge_fields.get(primary_selector)
-        if isinstance(sub, dict):
-            flat_merge = {str(k): str(v) for k, v in sub.items()}
+    def _merge_for(selector: str) -> dict[str, str]:
+        if isinstance(merge_fields, dict):
+            sub = merge_fields.get(selector)
+            if isinstance(sub, dict):
+                return {str(k): str(v) for k, v in sub.items()}
+        return {}
+
+    def _cleanse_for(target_name: str) -> dict[str, Any]:
+        wildcard_filters: list[str] = ["strip", "blank_to_null"]
+        if target_name in _MDC_TABLES:
+            wildcard_filters.extend(["dash_to_null", "strip_comma"])
+        rules: dict[str, list[str]] = {"*": wildcard_filters}
+        if api_id in _ETF_PDF_DATE_APIS:
+            rules["std_dt"] = ["digits_only"]
+        return {"lowercase_keys": True, "rules": rules}
+
+    outputs: list[dict[str, Any]] = []
+    if output_type == "FILE":
+        staging_clean: dict[str, Any] = {}
+        file_target = str(staging_json.get("group") or ordered_selectors[0][1]).lower()
+        if staging_json.get("name"):
+            staging_clean["name"] = staging_json["name"]
+        if staging_json.get("unzip"):
+            staging_clean["unzip"] = bool(staging_json["unzip"])
+        outputs.append(
+            {
+                "selector": ".",
+                "target_name": file_target,
+                "layer": "binary",
+                "target_buckets": ["oci"],
+                "staging": staging_clean,
+            }
+        )
+    elif output_type == "PARQUET":
+        for idx, (sel, tgt) in enumerate(ordered_selectors):
+            out_dict: dict[str, Any] = {
+                "selector": sel,
+                "target_name": tgt,
+                "layer": "raw_clean",
+                "target_buckets": ["oci"],
+                "merge_fields": _merge_for(sel),
+                "row_stamp": row_stamp,
+                "cleanse": _cleanse_for(tgt),
+                "validation": {"empty_policy": empty_policy},
+            }
+            if is_repeated and snapshot_col and idx == 0:
+                out_dict["snapshot_column"] = snapshot_col
+            outputs.append(out_dict)
 
     engine_dict: dict[str, Any] = {
         "request": {
@@ -228,20 +268,14 @@ def convert_api_mst_row(row: dict[str, Any]) -> dict[str, Any]:
             "payload_xml": _as_str(row.get("payload_xml")),
             "behavior": _as_json(row.get("behavior_json")),
         },
-        "extract": {
+        "response": {
             "response_type": response_type if response_type != "" else "auto",
-            "selector": primary_selector,
-            "extra_selectors": extra_selectors,
             "parse": parse_json,
-            "merge_fields": flat_merge,
             "persist_env": persist_env,
         },
-        "cleanse": {
-            "lowercase_keys": True,
-            "rules": rules,
-        },
-        "contract": {
-            "empty_policy": empty_policy,
+        "execution": {
+            "job_key_params": job_key_params,
+            "is_repeated": is_repeated,
         },
         "session": {k: v for k, v in session_json.items()
                     if k in ("login", "logged_out", "blocked", "expect", "state")},
@@ -250,33 +284,13 @@ def convert_api_mst_row(row: dict[str, Any]) -> dict[str, Any]:
             for k in ("min_interval_sec", "page_delay_sec", "timeout_sec")
             if options.get(k) is not None
         },
+        "outputs": outputs,
     }
 
     if pagination:
         engine_dict["pagination"] = pagination
 
-    if sink_type != "SESSION":
-        engine_dict["sink"] = {
-            "target_name": target_name,
-            "layer": "binary" if sink_type == "BINARY" else "raw_clean",
-            "prefix": "v3",
-            "targets": ["oci"],
-            "mode": "append_snapshot" if is_repeated and snapshot_col else "replace_partition",
-            "row_stamp": row_stamp,
-            "job_key_params": job_key_params,
-            "is_repeated": is_repeated,
-            "snapshot_column": snapshot_col,
-            "staging": staging_json,
-        }
-
-    ext_dict: dict[str, Any] = {
-        "migrated_from": "v2",
-        "v2_record_map": record_map,
-    }
-    if len(record_map) > 1:
-        ext_dict["multi_selector_map"] = record_map
-
-    validated = ApiSpec.model_validate({"engine": engine_dict, "ext": ext_dict})
+    validated = ApiSpec.model_validate({"engine": engine_dict, "ext": {}})
 
     return {
         "api_id": api_id,
@@ -284,9 +298,8 @@ def convert_api_mst_row(row: dict[str, Any]) -> dict[str, Any]:
         "source_name": row["source_name"],
         "domain": row.get("domain"),
         "protocol": protocol,
-        "sink_type": sink_type,
+        "output_type": output_type,
         "status": "ACTIVE",
-        "schema_version": 1,
         "spec_json": validated.model_dump(mode="json", by_alias=True, exclude_none=True),
         "note": row.get("note"),
     }
@@ -422,17 +435,17 @@ def _upsert_neon(neon_dsn: str, apis: list[dict], jobs: list[dict], manual_data:
                 """
                 INSERT INTO api_mst (
                     api_id, api_name, source_name, domain, protocol,
-                    sink_type, status, schema_version, spec_json, note
+                    output_type, status, spec_json, note
                 ) VALUES (
                     %(api_id)s, %(api_name)s, %(source_name)s, %(domain)s, %(protocol)s,
-                    %(sink_type)s, %(status)s, %(schema_version)s, %(spec_json)s::jsonb, %(note)s
+                    %(output_type)s, %(status)s, %(spec_json)s::jsonb, %(note)s
                 )
                 ON CONFLICT (api_id) DO UPDATE SET
                     api_name = EXCLUDED.api_name,
                     source_name = EXCLUDED.source_name,
                     domain = EXCLUDED.domain,
                     protocol = EXCLUDED.protocol,
-                    sink_type = EXCLUDED.sink_type,
+                    output_type = EXCLUDED.output_type,
                     spec_json = EXCLUDED.spec_json,
                     note = EXCLUDED.note,
                     updated_at = now()
@@ -475,7 +488,7 @@ def _upsert_neon(neon_dsn: str, apis: list[dict], jobs: list[dict], manual_data:
                 DEFAULT_HOST_POLICIES,
             )
             # 4. manual ref tables
-            for table, (cols, pk_cols) in MANUAL_TABLES.items():
+            for table, (_, cols, pk_cols) in MANUAL_TABLES.items():
                 rows = manual_data.get(table, [])
                 if not rows:
                     continue
@@ -536,11 +549,11 @@ def main() -> None:
         jobs = [convert_builder_row(r) for r in raw_builders]
 
         manual_data: dict[str, list[dict[str, Any]]] = {}
-        for table, (cols, _) in MANUAL_TABLES.items():
+        for table, (ora_table, cols, _) in MANUAL_TABLES.items():
             try:
-                manual_data[table] = _fetch_oracle_dicts(ora, f"SELECT {', '.join(cols)} FROM {table}")
+                manual_data[table] = _fetch_oracle_dicts(ora, f"SELECT {', '.join(cols)} FROM {ora_table}")
             except Exception as exc:
-                print(f"  [WARN] manual table {table} skipped: {exc}")
+                print(f"  [WARN] manual table {table} ({ora_table}) skipped: {exc}")
                 manual_data[table] = []
 
         print("\n=== Migration Summary (validated via Pydantic ApiSpec / ScrapeJobSpec) ===")

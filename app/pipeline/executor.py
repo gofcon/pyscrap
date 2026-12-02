@@ -15,7 +15,7 @@ import itertools
 import os
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Callable
 
@@ -23,7 +23,7 @@ from app.errors import ConfigError, ScrapeError, SessionExpired, SourceRefused, 
 from app.storage.object_storage import bucket_name
 from app.core.batch_cache import DailyConfigSnapshot, LocalRunLedger, RunLedgerEntry
 from app.storage.binary_sink import publish_binary_payload
-from app.ingest.cleanse import ContractResult, apply_cleanse, evaluate_contract
+from app.ingest.cleanse import ValidationResult, apply_cleanse, evaluate_validation
 from app.pipeline.duckdb_runner import (
     build_duckdb_config,
     register_duckdb_views,
@@ -31,17 +31,16 @@ from app.pipeline.duckdb_runner import (
     run_duckdb_job,
 )
 from app.ingest.http_fetcher import (
-    collect_http_bundle,
-    collect_http_records,
+    collect_http_outputs,
     cooldown_for_host,
     fetch_http_binary,
     host_for_api_spec,
     http_state_key,
-    run_http_session_login,
+    run_http_auth,
 )
 from app.storage.parquet_sink import publish_parquet_batch
-from app.core.session_store import clear_session_state, save_session_tokens
-from app.core.spec import ApiSpec, EtlJobSpec, ScrapeJobSpec
+from app.core.session_store import clear_session_state
+from app.core.spec import ApiSpec, EtlJobSpec, OutputSpec, ScrapeJobSpec
 
 KST = timezone(timedelta(hours=9))
 _CYCLE_RE = re.compile(r"^(\d+)([mhdw])(?:_\w+)?$")
@@ -193,23 +192,33 @@ def expand_scrape_params(
     return combos
 
 
+def _normalize_output_type(api_row: dict[str, Any]) -> str:
+    raw = (api_row.get("output_type") or api_row.get("sink_type") or "PARQUET").upper()
+    if raw == "BINARY":
+        return "FILE"
+    if raw == "SESSION":
+        return "AUTH"
+    return raw
+
+
 def _partition_key(spec: ApiSpec, params: dict[str, Any]) -> str:
-    keys = spec.engine.sink.job_key_params if spec.engine.sink else []
+    keys = spec.engine.execution.job_key_params
     if not keys:
         return "ALL"
     return "_".join(str(params.get(k, "")) for k in keys)
 
 
-def _stamp_key_params(spec: ApiSpec, params: dict[str, Any], snapshot_unit: str | None) -> dict[str, Any]:
+def _stamp_output_params(
+    output: OutputSpec,
+    params: dict[str, Any],
+    snapshot_unit: str | None,
+) -> dict[str, Any]:
     out: dict[str, Any] = {}
-    sink = spec.engine.sink
-    if not sink:
-        return out
-    for param_key, col_name in sink.row_stamp.items():
+    for param_key, col_name in output.row_stamp.items():
         if param_key in params:
             out[col_name] = params[param_key]
-    if sink.snapshot_column:
-        out[sink.snapshot_column] = resolve_snapshot_now(snapshot_unit)
+    if output.snapshot_column:
+        out[output.snapshot_column] = resolve_snapshot_now(snapshot_unit)
     return out
 
 
@@ -218,65 +227,67 @@ class DryRunResult:
     api_id: str
     raw_count: int
     cleaned_count: int
-    contract: ContractResult
+    validation: ValidationResult
     columns: list[str]
     sample_rows: list[dict[str, Any]]
+    outputs: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def contract(self) -> ValidationResult:
+        """Backwards-compatible alias for ``validation``."""
+        return self.validation
 
 
-def _run_session_login(
+def _run_auth_api(
     snapshot: DailyConfigSnapshot,
-    login_api_id: str,
+    auth_api_id: str,
     params: dict[str, Any] | None = None,
-) -> None:
-    """Execute a ``sink_type='SESSION'`` login API (HTTP or BROWSER) and refresh cookies."""
-    login_row = snapshot.apis.get(login_api_id)
-    if login_row is None:
-        raise ConfigError(f"session.login references missing api_id={login_api_id!r}")
-    login_spec = ApiSpec.model_validate(login_row["spec_json"])
-    proto = (login_row.get("protocol") or "HTTP").upper()
-    clear_session_state(http_state_key(login_api_id, login_spec))
+) -> dict[str, Any]:
+    """Execute an ``output_type='AUTH'`` API (cookie login and/or ``persist_env`` OAuth token)."""
+    auth_row = snapshot.apis.get(auth_api_id)
+    if auth_row is None:
+        raise ConfigError(f"session.login references missing api_id={auth_api_id!r}")
+    auth_spec = ApiSpec.model_validate(auth_row["spec_json"])
+    proto = (auth_row.get("protocol") or "HTTP").upper()
+    if auth_spec.engine.response.response_type.lower() == "session" or proto == "BROWSER":
+        clear_session_state(http_state_key(auth_api_id, auth_spec))
     if proto == "BROWSER":
-        from app.ingest.browser_runner import collect_browser_bundle
+        from app.ingest.browser_runner import collect_browser_outputs
 
-        collect_browser_bundle(
-            login_api_id, login_spec, params or {}, host_policies=snapshot.host_policies
+        collect_browser_outputs(
+            auth_api_id, auth_spec, params or {}, host_policies=snapshot.host_policies
         )
-    else:
-        run_http_session_login(
-            login_api_id, login_spec, params or {}, host_policies=snapshot.host_policies
-        )
+        return {"cookie_path": http_state_key(auth_api_id, auth_spec), "persisted_tokens": []}
+    return run_http_auth(
+        auth_api_id, auth_spec, params or {}, host_policies=snapshot.host_policies
+    )
 
 
 def _fetch_partition_data(
     snapshot: DailyConfigSnapshot,
     api_id: str,
     protocol: str,
-    sink_type: str,
+    output_type: str,
     api_spec: ApiSpec,
     params: dict[str, Any],
-) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], list[tuple[str, bytes]]]:
-    """Fetch one partition (HTTP or BROWSER, PARQUET or BINARY) with 1 auto re-login retry."""
+) -> tuple[dict[str, list[dict[str, Any]]], list[tuple[str, bytes]]]:
+    """Fetch one partition (HTTP or BROWSER, PARQUET or FILE) with 1 auto re-auth retry."""
     def _once():
         if protocol == "BROWSER":
-            from app.ingest.browser_runner import collect_browser_bundle
+            from app.ingest.browser_runner import collect_browser_outputs
 
-            return collect_browser_bundle(
+            return collect_browser_outputs(
                 api_id, api_spec, params, host_policies=snapshot.host_policies
             )
-        if sink_type == "BINARY":
+        if output_type == "FILE":
             fname, blob = fetch_http_binary(
                 api_id, api_spec, params, host_policies=snapshot.host_policies
             )
-            return [], {}, [(fname, blob)]
-        if api_spec.engine.extract.extra_selectors:
-            primary, extras = collect_http_bundle(
-                api_id, api_spec, params, host_policies=snapshot.host_policies
-            )
-            return primary, extras, []
-        primary = collect_http_records(
+            return {}, [(fname, blob)]
+        out_map = collect_http_outputs(
             api_id, api_spec, params, host_policies=snapshot.host_policies
         )
-        return primary, {}, []
+        return out_map, []
 
     try:
         return _once()
@@ -284,7 +295,7 @@ def _fetch_partition_data(
         login_id = api_spec.engine.session.login
         if not login_id:
             raise
-        _run_session_login(snapshot, login_id)
+        _run_auth_api(snapshot, login_id)
         return _once()
 
 
@@ -295,35 +306,36 @@ def dry_run_api(
     *,
     sample_limit: int = 5,
 ) -> DryRunResult:
-    """Fetch 1 request, cleanse, and evaluate contract WITHOUT uploading or logging."""
+    """Fetch 1 request, cleanse, and evaluate validation WITHOUT uploading or logging."""
     api_row = snapshot.apis.get(api_id)
     if api_row is None:
         raise ConfigError(f"No api_mst row for {api_id!r} in local snapshot")
     proto = (api_row.get("protocol") or "HTTP").upper()
-    sink_type = (api_row.get("sink_type") or "PARQUET").upper()
+    output_type = _normalize_output_type(api_row)
     if proto not in ("HTTP", "BROWSER"):
         raise ConfigError(f"{api_id}: unsupported protocol={proto!r}")
 
     spec = ApiSpec.model_validate(api_row["spec_json"])
-    if sink_type == "SESSION":
-        _run_session_login(snapshot, api_id, params or {})
+    if output_type == "AUTH":
+        auth_res = _run_auth_api(snapshot, api_id, params or {})
         return DryRunResult(
             api_id=api_id,
             raw_count=0,
             cleaned_count=0,
-            contract=ContractResult(action="commit", ok=True, row_count=0),
+            validation=ValidationResult(action="commit", ok=True, row_count=0),
             columns=[],
-            sample_rows=[],
+            sample_rows=[auth_res] if auth_res.get("persisted_tokens") else [],
+            outputs=[],
         )
 
-    raw, _, downloads = _fetch_partition_data(snapshot, api_id, proto, sink_type, spec, params or {})
-    if sink_type == "BINARY":
+    out_map, downloads = _fetch_partition_data(snapshot, api_id, proto, output_type, spec, params or {})
+    if output_type == "FILE":
         meta_rows = [{"file_name": fn, "size_bytes": len(blob)} for fn, blob in downloads]
         return DryRunResult(
             api_id=api_id,
             raw_count=len(meta_rows),
             cleaned_count=len(meta_rows),
-            contract=ContractResult(
+            validation=ValidationResult(
                 action="commit" if meta_rows else "fail",
                 ok=bool(meta_rows),
                 row_count=len(meta_rows),
@@ -332,17 +344,58 @@ def dry_run_api(
             sample_rows=meta_rows[:sample_limit],
         )
 
-    key_params = _stamp_key_params(spec, params or {}, snapshot_unit=None)
-    cleaned = apply_cleanse(raw, spec.engine.cleanse, key_params=key_params, meta={"api_id": api_id})
-    contract = evaluate_contract(cleaned, spec.engine.contract)
-    cols = list(cleaned[0].keys()) if cleaned else []
+    if not spec.engine.outputs:
+        raise ConfigError(f"{api_id}: engine.outputs must contain at least 1 OutputSpec for output_type={output_type!r}")
+
+    output_summaries: list[dict[str, Any]] = []
+    first_raw = 0
+    first_cleaned: list[dict[str, Any]] = []
+    first_val: ValidationResult | None = None
+    all_ok = True
+    all_violations: list[str] = []
+
+    for idx, out in enumerate(spec.engine.outputs):
+        raw = out_map.get(out.target_name, [])
+        key_params = _stamp_output_params(out, params or {}, snapshot_unit=None)
+        cleaned = apply_cleanse(raw, out.cleanse, key_params=key_params, meta={"api_id": api_id})
+        val = evaluate_validation(cleaned, out.validation)
+        cols = list(cleaned[0].keys()) if cleaned else []
+        output_summaries.append({
+            "target_name": out.target_name,
+            "layer": out.layer,
+            "raw_count": len(raw),
+            "cleaned_count": len(cleaned),
+            "validation_ok": val.ok,
+            "validation_action": val.action,
+            "violations": val.violations,
+            "columns": cols,
+            "sample_rows": cleaned[:sample_limit],
+        })
+        if not val.ok:
+            all_ok = False
+            all_violations.extend(f"[{out.target_name}] {v}" for v in val.violations)
+        if idx == 0:
+            first_raw = len(raw)
+            first_cleaned = cleaned
+            first_val = val
+
+    overall_val = first_val or ValidationResult(action="commit", ok=True, row_count=0)
+    if not all_ok:
+        overall_val = ValidationResult(
+            action="fail",
+            ok=False,
+            row_count=len(first_cleaned),
+            violations=all_violations,
+        )
+    cols = list(first_cleaned[0].keys()) if first_cleaned else []
     return DryRunResult(
         api_id=api_id,
-        raw_count=len(raw),
-        cleaned_count=len(cleaned),
-        contract=contract,
+        raw_count=first_raw,
+        cleaned_count=len(first_cleaned),
+        validation=overall_val,
         columns=cols,
-        sample_rows=cleaned[:sample_limit],
+        sample_rows=first_cleaned[:sample_limit],
+        outputs=output_summaries,
     )
 
 
@@ -361,12 +414,13 @@ def execute_etl_job(
 
     day = target_date or now_kst().strftime("%Y%m%d")
     run_ledger = ledger or LocalRunLedger(day)
+    buckets = list(job_row.get("target_buckets") or job_row.get("targets") or ["oci"])
     spec = EtlJobSpec.model_validate({
         "job_id": job_id,
         "sql_text": job_row["sql_text"],
         "output_layer": job_row.get("output_layer", "daily"),
         "target_name": job_row["target_name"],
-        "targets": list(job_row.get("targets") or ["oci"]),
+        "target_buckets": buckets,
         "memory_limit": job_row.get("memory_limit", "1GB"),
         "threads": job_row.get("threads", 2),
         "min_rows": job_row.get("min_rows", 0),
@@ -377,7 +431,7 @@ def execute_etl_job(
             from app.pipeline.code_harvester import harvest_src_codes
 
             res = harvest_src_codes(
-                targets=spec.targets,
+                targets=spec.target_buckets,
                 memory_limit=spec.memory_limit,
                 threads=spec.threads,
                 skip_unconfigured_targets=skip_unconfigured_targets,
@@ -452,44 +506,47 @@ def execute_api_job(
     if api_row is None:
         raise ConfigError(f"{job_id}: references missing api_id={api_id!r}")
     protocol = (api_row.get("protocol") or "HTTP").upper()
-    sink_type = (api_row.get("sink_type") or "PARQUET").upper()
+    output_type = _normalize_output_type(api_row)
     if protocol not in ("HTTP", "BROWSER"):
         raise ConfigError(f"{job_id}: unsupported protocol={protocol!r}")
 
     api_spec = ApiSpec.model_validate(api_row["spec_json"])
-    if sink_type == "SESSION":
+    if output_type == "AUTH":
         started = time.monotonic()
         try:
-            _run_session_login(snapshot, api_id)
+            auth_res = _run_auth_api(snapshot, api_id)
             run_ledger.append(RunLedgerEntry(
                 job_type="API",
                 job_id=job_id,
                 api_id=api_id,
-                partition_key="SESSION",
+                partition_key="AUTH",
                 target_date=day,
                 status="SUCCESS",
                 record_count=0,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 attempt_no=attempt_no,
             ))
-            return {
+            out_dict: dict[str, Any] = {
                 "job_id": job_id,
                 "job_type": "API",
                 "api_id": api_id,
-                "sink_type": "SESSION",
+                "output_type": "AUTH",
                 "partitions_succeeded": 1,
                 "partitions_failed": 0,
                 "partitions_skipped": 0,
                 "rows": 0,
                 "uris": {},
             }
+            if auth_res.get("persisted_tokens"):
+                out_dict["persisted_tokens"] = auth_res["persisted_tokens"]
+            return out_dict
         except Exception as exc:
             err = classify(exc)
             run_ledger.append(RunLedgerEntry(
                 job_type="API",
                 job_id=job_id,
                 api_id=api_id,
-                partition_key="SESSION",
+                partition_key="AUTH",
                 target_date=day,
                 status=err.log_status,
                 error_code=type(err).__name__,
@@ -499,8 +556,9 @@ def execute_api_job(
             ))
             raise
 
-    if api_spec.engine.sink is None:
-        raise ConfigError(f"{api_id}: sink spec is required for api_job")
+    outputs = api_spec.engine.outputs
+    if not outputs:
+        raise ConfigError(f"{api_id}: engine.outputs must contain at least 1 OutputSpec for output_type={output_type!r}")
 
     scrape_spec = ScrapeJobSpec.model_validate({
         "params": job_row.get("params_json") or {},
@@ -533,18 +591,17 @@ def execute_api_job(
         param_sets = param_sets[:limit]
 
     already_done = run_ledger.succeeded_partitions(job_id, job_type="API")
-    bundled_rows: list[dict[str, Any]] = []
-    extra_bundled: dict[str, list[dict[str, Any]]] = {}
+    is_repeated = api_spec.engine.execution.is_repeated
+    bundled_by_target: dict[str, list[dict[str, Any]]] = {out.target_name: [] for out in outputs}
     pending_success: list[RunLedgerEntry] = []
-    persisted_tokens: list[str] = []
     binary_uris: dict[str, str] = {}
+    binary_row_count = 0
     succeeded = failed = skipped = breaker_skipped = 0
-    persist_map = api_spec.engine.extract.persist_env or {}
     refused_exc: SourceRefused | None = None
 
     for params in param_sets:
         pkey = _partition_key(api_spec, params)
-        if not api_spec.engine.sink.is_repeated and (pkey, day) in already_done:
+        if not is_repeated and (pkey, day) in already_done:
             skipped += 1
             continue
         if streak.is_tripped(api_id):
@@ -563,22 +620,23 @@ def execute_api_job(
             continue
         started = time.monotonic()
         try:
-            raw, extra_raw, downloads = _fetch_partition_data(
-                snapshot, api_id, protocol, sink_type, api_spec, params
+            out_map, downloads = _fetch_partition_data(
+                snapshot, api_id, protocol, output_type, api_spec, params
             )
 
-            if sink_type == "BINARY":
-                sink = api_spec.engine.sink
+            if output_type == "FILE":
+                file_out = outputs[0]
+                staging_cfg = file_out.staging.model_dump(exclude_none=True) if file_out.staging else {}
                 bin_records: list[dict[str, Any]] = []
                 last_bin_uris: dict[str, str] = {}
                 for fname, blob in downloads:
                     recs, uris = publish_binary_payload(
                         blob,
-                        staging=sink.staging or {},
+                        target_name=file_out.target_name,
+                        staging=staging_cfg,
                         params=params,
                         fallback_name=fname,
-                        targets=sink.targets,
-                        prefix=sink.prefix,
+                        target_buckets=file_out.target_buckets,
                         skip_unconfigured_targets=skip_unconfigured_targets,
                     )
                     bin_records.extend(recs)
@@ -586,12 +644,13 @@ def execute_api_job(
                 duration_ms = int((time.monotonic() - started) * 1000)
                 if not bin_records:
                     raise ConfigError(f"{api_id}: binary download produced 0 files")
-                key_params = _stamp_key_params(api_spec, params, job_row.get("snapshot_unit"))
+                key_params = _stamp_output_params(file_out, params, job_row.get("snapshot_unit"))
                 meta = {"api_id": api_id, "job_id": job_id, "target_date": day}
                 for rec in bin_records:
                     rec.update(key_params)
                     rec.update(meta)
                 binary_uris = last_bin_uris
+                binary_row_count += len(bin_records)
                 succeeded += 1
                 streak.record(api_id, None)
                 run_ledger.append(RunLedgerEntry(
@@ -606,33 +665,29 @@ def execute_api_job(
                     attempt_no=attempt_no,
                     output_uris=last_bin_uris,
                 ))
-                bundled_rows.extend(bin_records)
                 continue
 
-            if persist_map and raw:
-                token_updates = {
-                    env_key: raw[0].get(field_name)
-                    for field_name, env_key in persist_map.items()
-                    if raw[0].get(field_name) is not None
-                }
-                if token_updates:
-                    written = save_session_tokens(token_updates)
-                    persisted_tokens.extend(sorted(written.keys()))
-
-            key_params = _stamp_key_params(api_spec, params, job_row.get("snapshot_unit"))
+            # PARQUET: All-or-Nothing cleanse & validation across all outputs[]
             meta = {"api_id": api_id, "job_id": job_id, "target_date": day}
-            cleaned = apply_cleanse(
-                raw,
-                api_spec.engine.cleanse,
-                key_params=key_params,
-                meta=meta,
-            )
-            contract = evaluate_contract(cleaned, api_spec.engine.contract)
-            duration_ms = int((time.monotonic() - started) * 1000)
+            staged_cleaned: dict[str, list[dict[str, Any]]] = {}
+            all_empty_skip = True
+            violations: list[str] = []
 
-            if contract.action == "fail":
-                raise ConfigError(f"{api_id}: contract failed: {'; '.join(contract.violations)}")
-            if contract.action in ("pending", "keep_previous"):
+            for out in outputs:
+                raw_rows = out_map.get(out.target_name, [])
+                key_params = _stamp_output_params(out, params, job_row.get("snapshot_unit"))
+                cleaned = apply_cleanse(raw_rows, out.cleanse, key_params=key_params, meta=meta)
+                val = evaluate_validation(cleaned, out.validation)
+                if val.action == "fail":
+                    violations.extend(f"[{out.target_name}] {v}" for v in val.violations)
+                elif val.action not in ("pending", "keep_previous"):
+                    all_empty_skip = False
+                    staged_cleaned[out.target_name] = cleaned
+
+            duration_ms = int((time.monotonic() - started) * 1000)
+            if violations:
+                raise ConfigError(f"{api_id}: validation failed: {'; '.join(violations)}")
+            if all_empty_skip:
                 run_ledger.append(RunLedgerEntry(
                     job_type="API",
                     job_id=job_id,
@@ -646,11 +701,10 @@ def execute_api_job(
                 ))
                 continue
 
-            bundled_rows.extend(cleaned)
-            for extra_target, e_rows in extra_raw.items():
-                if e_rows:
-                    e_cleaned = apply_cleanse(e_rows, api_spec.engine.cleanse, key_params=key_params, meta=meta)
-                    extra_bundled.setdefault(extra_target, []).extend(e_cleaned)
+            primary_rows_count = len(staged_cleaned.get(outputs[0].target_name, []))
+            for tname, rows in staged_cleaned.items():
+                if rows:
+                    bundled_by_target[tname].extend(rows)
             succeeded += 1
             streak.record(api_id, None)
             pending_success.append(RunLedgerEntry(
@@ -660,7 +714,7 @@ def execute_api_job(
                 partition_key=pkey,
                 target_date=day,
                 status="SUCCESS",
-                record_count=len(cleaned),
+                record_count=primary_rows_count,
                 duration_ms=duration_ms,
                 attempt_no=attempt_no,
             ))
@@ -697,50 +751,39 @@ def execute_api_job(
             ))
 
     uploaded_uris: dict[str, str] = dict(binary_uris)
-    extra_uris: dict[str, dict[str, str]] = {}
-    if bundled_rows and sink_type != "BINARY":
-        sink = api_spec.engine.sink
-        # Use a deterministic filename only on a clean single-pass overwrite so
-        # partial flushes (before SourceRefused) or resumed passes never wipe
-        # previously uploaded partitions from the same day.
+    output_uris_by_target: dict[str, dict[str, str]] = {}
+    has_any_parquet_rows = any(bundled_by_target.values())
+    if has_any_parquet_rows and output_type != "FILE":
         is_clean_overwrite = (
-            not sink.is_repeated
+            not is_repeated
             and scrape_spec.save_mode == "overwrite"
             and attempt_no == 1
             and skipped == 0
             and refused_exc is None
             and breaker_skipped == 0
         )
-        if is_clean_overwrite:
-            batch_name = job_id.lower()
-        else:
-            batch_name = f"{job_id.lower()}_{now_kst().strftime('%H%M%S')}"
+        batch_name = (
+            job_id.lower()
+            if is_clean_overwrite
+            else f"{job_id.lower()}_{now_kst().strftime('%H%M%S')}"
+        )
         try:
-            res = publish_parquet_batch(
-                bundled_rows,
-                target_name=sink.target_name,
-                target_date=day,
-                layer=sink.layer,
-                batch_name=batch_name,
-                targets=sink.targets,
-                prefix=sink.prefix,
-                skip_unconfigured_targets=skip_unconfigured_targets,
-            )
-            uploaded_uris = res.uploaded_uris
-            for extra_target, e_rows in extra_bundled.items():
-                if not e_rows:
+            for idx, out in enumerate(outputs):
+                rows = bundled_by_target.get(out.target_name, [])
+                if not rows:
                     continue
-                e_res = publish_parquet_batch(
-                    e_rows,
-                    target_name=extra_target,
+                res = publish_parquet_batch(
+                    rows,
+                    target_name=out.target_name,
                     target_date=day,
-                    layer=sink.layer,
+                    layer=out.layer,
                     batch_name=batch_name,
-                    targets=sink.targets,
-                    prefix=sink.prefix,
+                    target_buckets=out.target_buckets,
                     skip_unconfigured_targets=skip_unconfigured_targets,
                 )
-                extra_uris[extra_target] = e_res.uploaded_uris
+                output_uris_by_target[out.target_name] = res.uploaded_uris
+                if idx == 0 or not uploaded_uris:
+                    uploaded_uris = res.uploaded_uris
         except Exception as exc:
             err = classify(exc)
             for entry in pending_success:
@@ -764,6 +807,11 @@ def execute_api_job(
     if refused_exc is not None:
         raise refused_exc
 
+    total_rows = (
+        binary_row_count
+        if output_type == "FILE"
+        else len(bundled_by_target.get(outputs[0].target_name, []))
+    )
     result: dict[str, Any] = {
         "job_id": job_id,
         "job_type": "API",
@@ -771,15 +819,13 @@ def execute_api_job(
         "partitions_succeeded": succeeded,
         "partitions_failed": failed,
         "partitions_skipped": skipped + breaker_skipped,
-        "rows": len(bundled_rows),
+        "rows": total_rows,
         "uris": uploaded_uris,
     }
     if breaker_skipped:
         result["breaker_skipped"] = breaker_skipped
-    if extra_uris:
-        result["extra_uris"] = extra_uris
-    if persisted_tokens:
-        result["persisted_tokens"] = sorted(set(persisted_tokens))
+    if len(output_uris_by_target) > 1:
+        result["output_uris"] = output_uris_by_target
     return result
 
 
@@ -978,7 +1024,7 @@ def execute_schedule_cycle(
 
         if login_id:
             try:
-                _run_session_login(snapshot, login_id)
+                _run_auth_api(snapshot, login_id)
             except Exception as exc:
                 err = classify(exc)
                 for jid, jtype in pending:

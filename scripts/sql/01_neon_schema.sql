@@ -10,10 +10,10 @@
 --   - job_log        : 통합 실행 이력 + 멱등성 원장 (야간 1회 벌크 적재)
 --   - host_policy    : 호스트별 호출 간격 / 차단 쿨다운 정책
 --   - duckdb_view    : 내장 DuckDB (params_json · etl_job) 공통 TEMP VIEW 선언 레지스트리
---   - 수기 테이블    : user_etf, mst_code, user_code_map, krx_index_mst,
---                      mst_index, meta_fuopt_info (필요 시 user_xxx 계속 추가)
+--   - 수기 테이블    : user_etf, user_code, user_code_map, user_krx_index,
+--                      user_index, user_fuopt_info (public.user_% 자동 탐색·미러링)
 --   - 금융 데이터    : 결과 43표 + 파생 마스터(mst_etf/mst_fuopt/mst_bond/mst_stock/
---                      meta_maturity/stock_index_his)는 전부 버킷 v3/ Parquet 으로 일원화
+--                      mst_code/meta_maturity/stock_index_his)는 전부 버킷 v3/ Parquet 으로 일원화
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
@@ -44,10 +44,9 @@ CREATE TABLE IF NOT EXISTS api_mst (
     source_name     VARCHAR(20)  NOT NULL,
     domain          VARCHAR(20),
     protocol        VARCHAR(10)  NOT NULL CHECK (protocol IN ('HTTP', 'BROWSER')),
-    sink_type       VARCHAR(15)  NOT NULL CHECK (sink_type IN ('PARQUET', 'BINARY', 'SESSION')),
+    output_type     VARCHAR(15)  NOT NULL CHECK (output_type IN ('PARQUET', 'FILE', 'AUTH')),
     status          VARCHAR(10)  NOT NULL DEFAULT 'DRAFT'
                     CHECK (status IN ('DRAFT', 'ACTIVE', 'PAUSED')),
-    schema_version  SMALLINT     NOT NULL DEFAULT 1,
     -- engine: 엄격 검증 대상 / ext: 운영자 자유 확장 영역 (Python 수정 0)
     spec_json       JSONB        NOT NULL
                     CHECK (jsonb_typeof(spec_json) = 'object' AND spec_json ? 'engine'),
@@ -117,11 +116,12 @@ CREATE INDEX IF NOT EXISTS ix_api_job_schedule
 CREATE INDEX IF NOT EXISTS ix_api_job_api_id
     ON api_job (api_id);
 
--- DuckDB 후처리 · 일별 정제 · 월별 Compaction · 금융 마스터/스냅샷 갱신 실행 정의
+-- DuckDB 후처리 · 일별 정제 · 월별 Compaction · 금융 마스터/스냅샷/마트 갱신 실행 정의
 -- 경로 규약은 엔진이 output_layer + target_name 으로 자동 생성한다:
 --   - snapshot : v3/snapshot/<target_name>.parquet
 --   - daily    : v3/daily/<target_name>/ym=YYYYMM/dt=YYYYMMDD/YYYYMMDD.parquet
 --   - monthly  : v3/monthly/<target_name>/ym=YYYYMM/YYYYMM.parquet
+--   - mart     : v3/mart/<target_name>.parquet  (수동/분석 마트는 schedule_tag='manual' 권장)
 DROP TABLE IF EXISTS etl_job;
 CREATE TABLE etl_job (
     job_id          VARCHAR(100) PRIMARY KEY,
@@ -129,10 +129,10 @@ CREATE TABLE etl_job (
     run_order       SMALLINT     NOT NULL DEFAULT 200,  -- 같은 schedule_tag 내 API 수집 이후 실행
     is_active       BOOLEAN      NOT NULL DEFAULT TRUE,
     output_layer    VARCHAR(15)  NOT NULL DEFAULT 'daily'
-                    CHECK (output_layer IN ('snapshot', 'daily', 'monthly')),
+                    CHECK (output_layer IN ('snapshot', 'daily', 'monthly', 'mart')),
     target_name     VARCHAR(100) NOT NULL
                     CHECK (target_name ~ '^[a-z0-9_]+$'),
-    targets         TEXT[]       NOT NULL DEFAULT ARRAY['oci']::TEXT[],
+    target_buckets  TEXT[]       NOT NULL DEFAULT ARRAY['oci']::TEXT[],
     memory_limit    VARCHAR(16)  NOT NULL DEFAULT '1GB',
     threads         SMALLINT     NOT NULL DEFAULT 2 CHECK (threads BETWEEN 1 AND 8),
     min_rows        INTEGER      NOT NULL DEFAULT 0 CHECK (min_rows >= 0),
@@ -210,8 +210,8 @@ CREATE TABLE IF NOT EXISTS duckdb_view (
 );
 
 -- ----------------------------------------------------------------------------
--- 2. 수기 입력 테이블 (재수집 불가 · Oracle v2 REF 컬럼과 1:1 일치)
---    필요 시 user_xxx 보정 테이블을 같은 방식으로 추가한다.
+-- 2. 수기 입력 테이블 (재수집 불가 · public.user_% 네이밍 통일 -> 자동 탐색/미러링)
+--    새 수기 테이블 user_xxx 를 추가하면 neon_sync 가 자동으로 v3/snapshot/user_xxx.parquet 발행
 -- ----------------------------------------------------------------------------
 
 DROP TABLE IF EXISTS user_etf;
@@ -223,8 +223,8 @@ CREATE TABLE user_etf (
     updated_at      TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
-DROP TABLE IF EXISTS mst_code;
-CREATE TABLE mst_code (
+DROP TABLE IF EXISTS user_code;
+CREATE TABLE user_code (
     code_group      VARCHAR(40)  NOT NULL,
     code            VARCHAR(40)  NOT NULL,
     code_nm         VARCHAR(200) NOT NULL,
@@ -247,8 +247,8 @@ CREATE TABLE user_code_map (
     PRIMARY KEY (table_name, column_name, code_value)
 );
 
-DROP TABLE IF EXISTS krx_index_mst;
-CREATE TABLE krx_index_mst (
+DROP TABLE IF EXISTS user_krx_index;
+CREATE TABLE user_krx_index (
     ind_tp_cd       VARCHAR(4)   NOT NULL,
     idx_ind_cd      VARCHAR(4)   NOT NULL,
     idx_nm          VARCHAR(100) NOT NULL,
@@ -266,7 +266,7 @@ CREATE TABLE krx_index_mst (
     PRIMARY KEY (ind_tp_cd, idx_ind_cd)
 );
 
-CREATE TABLE IF NOT EXISTS mst_index (
+CREATE TABLE IF NOT EXISTS user_index (
     mv_id           VARCHAR(10)  PRIMARY KEY,
     idx_nm          VARCHAR(100) NOT NULL,
     idx_eng_nm      VARCHAR(150),
@@ -278,7 +278,7 @@ CREATE TABLE IF NOT EXISTS mst_index (
     updated_at      TIMESTAMPTZ  NOT NULL DEFAULT now()
 );
 
-CREATE TABLE IF NOT EXISTS meta_fuopt_info (
+CREATE TABLE IF NOT EXISTS user_fuopt_info (
     prod_type       VARCHAR(20)  NOT NULL,
     ul_code         VARCHAR(20)  NOT NULL,
     ul_nm           VARCHAR(100) NOT NULL,
@@ -295,7 +295,7 @@ CREATE TABLE IF NOT EXISTS meta_fuopt_info (
     PRIMARY KEY (prod_type, ul_code)
 );
 
--- 코드 매핑 조인 뷰 (v2 07_code_registry.sql 과 동일)
+-- 코드 매핑 조인 뷰 (user_code_map + user_code)
 CREATE OR REPLACE VIEW v_code_map AS
 SELECT p.table_name,
        p.column_name,
@@ -306,6 +306,6 @@ SELECT p.table_name,
        m.parent_code,
        m.sort_order
   FROM user_code_map p
-  LEFT JOIN mst_code m
+  LEFT JOIN user_code m
          ON m.code_group = p.code_group
         AND m.code       = p.code;

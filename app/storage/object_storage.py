@@ -19,7 +19,7 @@ from typing import Iterable
 from urllib.parse import urlsplit
 
 V3_DEFAULT_PREFIX = "v3"
-VALID_V3_LAYERS = frozenset({"raw_clean", "snapshot", "daily", "monthly", "binary"})
+VALID_V3_LAYERS = frozenset({"raw_clean", "snapshot", "daily", "monthly", "mart", "binary", "meta"})
 _TARGET_NAME_RE = re.compile(r"^[a-z0-9_]+$")
 
 
@@ -84,11 +84,14 @@ def resolve_etl_object_key(
     - ``snapshot``: ``v3/snapshot/<target_name>.parquet``
     - ``daily``:    ``v3/daily/<target_name>/ym=YYYYMM/dt=YYYYMMDD/YYYYMMDD.parquet``
     - ``monthly``:  ``v3/monthly/<target_name>/ym=YYYYMM/YYYYMM.parquet``
+    - ``mart``:     ``v3/mart/<target_name>.parquet``
     """
     if not _TARGET_NAME_RE.match(target_name):
         raise ValueError(f"invalid target_name {target_name!r}; must match ^[a-z0-9_]+$")
     if output_layer == "snapshot":
         return build_v3_key("snapshot", f"{target_name}.parquet", prefix=prefix)
+    if output_layer == "mart":
+        return build_v3_key("mart", f"{target_name}.parquet", prefix=prefix)
     if output_layer == "daily":
         if len(target_date) != 8 or not target_date.isdigit():
             raise ValueError(f"daily output requires YYYYMMDD target_date, got {target_date!r}")
@@ -99,7 +102,7 @@ def resolve_etl_object_key(
         if len(ym) != 6 or not ym.isdigit():
             raise ValueError(f"monthly output requires YYYYMM target_ym, got {ym!r}")
         return build_v3_key("monthly", target_name, f"ym={ym}", f"{ym}.parquet", prefix=prefix)
-    raise ValueError(f"unsupported etl output_layer {output_layer!r}; expected snapshot|daily|monthly")
+    raise ValueError(f"unsupported etl output_layer {output_layer!r}; expected snapshot|daily|monthly|mart")
 
 
 def _load_target_from_env(name: str) -> S3TargetConfig | None:

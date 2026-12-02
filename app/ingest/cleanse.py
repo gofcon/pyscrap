@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
-from app.core.spec import CleanseSpec, ContractSpec
+from app.core.spec import CleanseSpec, ValidationSpec
 
 _NUMERIC_COMMA_RE = re.compile(r"^-?[\d,]+(?:\.\d+)?$")
 _NON_DIGIT_RE = re.compile(r"\D")
@@ -156,44 +156,44 @@ def apply_cleanse(
 
 
 @dataclass(frozen=True)
-class ContractResult:
+class ValidationResult:
     action: Literal["commit", "pending", "keep_previous", "fail"]
     ok: bool
     row_count: int
     violations: list[str] = field(default_factory=list)
 
 
-def evaluate_contract(
+def evaluate_validation(
     records: list[dict[str, Any]],
-    contract: ContractSpec,
-) -> ContractResult:
-    """Validate cleansed records against pre-sink quality rules."""
+    validation: ValidationSpec,
+) -> ValidationResult:
+    """Validate cleansed records against pre-publish quality rules."""
     count = len(records)
     if count == 0:
-        if contract.empty_policy == "pending":
-            return ContractResult(action="pending", ok=True, row_count=0)
-        if contract.empty_policy == "keep_previous":
-            return ContractResult(action="keep_previous", ok=True, row_count=0)
-        if contract.empty_policy == "fail" or contract.min_rows > 0:
-            return ContractResult(
+        if validation.empty_policy == "pending":
+            return ValidationResult(action="pending", ok=True, row_count=0)
+        if validation.empty_policy == "keep_previous":
+            return ValidationResult(action="keep_previous", ok=True, row_count=0)
+        if validation.empty_policy == "fail" or validation.min_rows > 0:
+            return ValidationResult(
                 action="fail",
                 ok=False,
                 row_count=0,
-                violations=[f"empty result (min_rows={contract.min_rows}, empty_policy={contract.empty_policy})"],
+                violations=[f"empty result (min_rows={validation.min_rows}, empty_policy={validation.empty_policy})"],
             )
-        return ContractResult(action="commit", ok=True, row_count=0)
+        return ValidationResult(action="commit", ok=True, row_count=0)
 
     violations: list[str] = []
-    if count < contract.min_rows:
-        violations.append(f"row_count={count} < min_rows={contract.min_rows}")
+    if count < validation.min_rows:
+        violations.append(f"row_count={count} < min_rows={validation.min_rows}")
 
-    for field_name in contract.not_null_fields:
+    for field_name in validation.not_null_fields:
         nulls = sum(1 for r in records if r.get(field_name) is None)
         if nulls:
             violations.append(f"field {field_name!r} has {nulls}/{count} null value(s)")
 
-    if contract.forbidden_values:
-        forbidden = set(contract.forbidden_values)
+    if validation.forbidden_values:
+        forbidden = set(validation.forbidden_values)
         for idx, rec in enumerate(records):
             for k, v in rec.items():
                 if isinstance(v, str) and v.strip() in forbidden:
@@ -202,18 +202,23 @@ def evaluate_contract(
             if len(violations) >= 10:
                 break
 
-    if contract.unique_keys:
+    if validation.unique_keys:
         seen: set[tuple[Any, ...]] = set()
         dups = 0
         for rec in records:
-            key = tuple(rec.get(k) for k in contract.unique_keys)
+            key = tuple(rec.get(k) for k in validation.unique_keys)
             if key in seen:
                 dups += 1
             else:
                 seen.add(key)
         if dups:
-            violations.append(f"unique_keys {contract.unique_keys} has {dups} duplicate row(s)")
+            violations.append(f"unique_keys {validation.unique_keys} has {dups} duplicate row(s)")
 
     if violations:
-        return ContractResult(action="fail", ok=False, row_count=count, violations=violations)
-    return ContractResult(action="commit", ok=True, row_count=count)
+        return ValidationResult(action="fail", ok=False, row_count=count, violations=violations)
+    return ValidationResult(action="commit", ok=True, row_count=count)
+
+
+# Backwards-compatible aliases
+ContractResult = ValidationResult
+evaluate_contract = evaluate_validation

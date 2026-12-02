@@ -1,7 +1,8 @@
 -- ============================================================================
--- pyscrap v3: etl_job 전체 시드 (총 27개 — v1/v2 Oracle 프로시저 100% 이관)
+-- pyscrap v3: etl_job 전체 시드 (총 30개 — v1/v2 Oracle 프로시저 100% 이관 + mst_code 스냅샷)
 --
---   [그룹 A] 금융 마스터 & 파생 갱신 (7개, output_layer=snapshot -> v3/snapshot/*.parquet)
+--   [그룹 A] 금융 마스터 & 파생 갱신 (8개, output_layer=snapshot -> v3/snapshot/*.parquet)
+--     0. REFRESH_REF_MST_CODE          (daily_early  190) <- user_code -> mst_code 정본 스냅샷
 --     1. REFRESH_REF_MST_STOCK         (daily_early  200) <- sp_mst_stock_sync + dedup
 --     2. REFRESH_REF_META_MATURITY     (daily_early  210) <- sp_meta_maturity_sync
 --     3. REFRESH_REF_MST_FUOPT         (daily_early  220) <- sp_mst_fuopt_sync
@@ -26,13 +27,35 @@
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
--- [그룹 A] 금융 마스터 & 파생 갱신 (7개)
+-- [그룹 A] 금융 마스터 & 파생 갱신 (8개)
 -- ----------------------------------------------------------------------------
+
+-- 0. REFRESH_REF_MST_CODE (Neon user_code 미러 -> 소비 정본 v3/snapshot/mst_code.parquet)
+INSERT INTO etl_job (
+    job_id, schedule_tag, run_order, is_active,
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows,
+    sql_text, note
+) VALUES (
+    'REFRESH_REF_MST_CODE', 'daily_early', 190, TRUE,
+    'snapshot', 'mst_code', ARRAY['oci', 'r2'], '256MB', 2, 0,
+    $$
+        SELECT *
+        FROM user_code
+        ORDER BY code_group, sort_order NULLS LAST, code
+    $$,
+    'Neon 수기 테이블 user_code 미러에서 소비 정본 mst_code 스냅샷 발행'
+)
+ON CONFLICT (job_id) DO UPDATE SET
+    schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
+    output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
+    threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
+    sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
 -- 1. REFRESH_REF_MST_STOCK (sp_mst_stock_sync + sp_krx_stock_base_dedup)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows,
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows,
     sql_text, note
 ) VALUES (
     'REFRESH_REF_MST_STOCK', 'daily_early', 200, TRUE,
@@ -88,14 +111,14 @@ INSERT INTO etl_job (
 ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
 -- 2. REFRESH_REF_META_MATURITY (sp_meta_maturity_sync)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows,
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows,
     sql_text, note
 ) VALUES (
     'REFRESH_REF_META_MATURITY', 'daily_early', 210, TRUE,
@@ -105,7 +128,7 @@ INSERT INTO etl_job (
             SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/meta_maturity.parquet')
         ),
         fuopt_info AS (
-            SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/meta_fuopt_info.parquet')
+            SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_fuopt_info.parquet')
         ),
         from_krx AS (
             SELECT
@@ -227,14 +250,14 @@ INSERT INTO etl_job (
 ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
 -- 3. REFRESH_REF_MST_FUOPT (sp_mst_fuopt_sync — meta_maturity 이후 실행)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows,
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows,
     sql_text, note
 ) VALUES (
     'REFRESH_REF_MST_FUOPT', 'daily_early', 220, TRUE,
@@ -244,7 +267,7 @@ INSERT INTO etl_job (
             SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/mst_fuopt.parquet')
         ),
         fuopt_info AS (
-            SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/meta_fuopt_info.parquet')
+            SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_fuopt_info.parquet')
         ),
         maturity AS (
             SELECT * FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/meta_maturity.parquet')
@@ -379,14 +402,14 @@ INSERT INTO etl_job (
 ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
 -- 4. REFRESH_REF_MST_BOND (sp_mst_bond_sync — daily_batch2 수집 앞)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows,
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows,
     sql_text, note
 ) VALUES (
     'REFRESH_REF_MST_BOND', 'daily_batch2', 50, TRUE,
@@ -430,14 +453,14 @@ INSERT INTO etl_job (
 ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
 -- 5. REFRESH_REF_MST_ETF (sp_mst_etf_sync — daily_batch2 수집 앞, OCI + R2 발행 대상)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows,
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows,
     sql_text, note
 ) VALUES (
     'REFRESH_REF_MST_ETF', 'daily_batch2', 60, TRUE,
@@ -540,14 +563,14 @@ INSERT INTO etl_job (
 ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
 -- 6. REFRESH_REF_STOCK_INDEX_HIS (sp_stock_index_his_sync + sp_kis_index_daily_dedup)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows,
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows,
     sql_text, note
 ) VALUES (
     'REFRESH_REF_STOCK_INDEX_HIS', 'daily_close', 180, TRUE,
@@ -558,12 +581,12 @@ INSERT INTO etl_job (
         ),
         fuopt_mv AS (
             SELECT DISTINCT ul_code, mv_id
-            FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/meta_fuopt_info.parquet')
+            FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_fuopt_info.parquet')
             WHERE mv_id IS NOT NULL
         ),
         krx_idx_mst AS (
             SELECT DISTINCT idx_nm, mv_id
-            FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/krx_index_mst.parquet')
+            FROM read_parquet('s3://${OCI_BUCKET}/v3/snapshot/user_krx_index.parquet')
             WHERE mv_id IS NOT NULL
         ),
         from_kis AS (
@@ -657,14 +680,14 @@ INSERT INTO etl_job (
 ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
 -- 7. REFRESH_REF_V_K2I_ATM (v_k2i_atm MV -> v3/snapshot/v_k2i_atm.parquet)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows,
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows,
     sql_text, note
 ) VALUES (
     'REFRESH_REF_V_K2I_ATM', 'daily_close', 190, TRUE,
@@ -706,7 +729,7 @@ INSERT INTO etl_job (
 ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
@@ -717,7 +740,7 @@ ON CONFLICT (job_id) DO UPDATE SET
 -- 8. CURATE_KIS_FUTOPT_PRICE_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_KIS_FUTOPT_PRICE_DAILY', 'daily_close', 200, TRUE,
     'daily', 'kis_futopt_price',
@@ -733,7 +756,7 @@ INSERT INTO etl_job (
 -- 9. CURATE_KIS_FUTOPT_PRICE1_DAILY (v_fuopt_price: 체결 있는 행 futs_prpr <> 0)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_KIS_FUTOPT_PRICE1_DAILY', 'daily_close', 205, TRUE,
     'daily', 'kis_futopt_price1',
@@ -750,7 +773,7 @@ INSERT INTO etl_job (
 -- 10. CURATE_KIS_FUTOPT_CHART_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_KIS_FUTOPT_CHART_DAILY', 'daily_close', 210, TRUE,
     'daily', 'kis_futopt_chart',
@@ -766,7 +789,7 @@ INSERT INTO etl_job (
 -- 11. CURATE_KIS_FUTOPT_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_KIS_FUTOPT_DAILY', 'daily_close', 215, TRUE,
     'daily', 'kis_futopt_daily',
@@ -782,7 +805,7 @@ INSERT INTO etl_job (
 -- 12. CURATE_KRX_OPT_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_KRX_OPT_DAILY', 'daily_close', 220, TRUE,
     'daily', 'krx_opt_daily',
@@ -798,7 +821,7 @@ INSERT INTO etl_job (
 -- 13. CURATE_KRX_FUT_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_KRX_FUT_DAILY', 'daily_close', 225, TRUE,
     'daily', 'krx_fut_daily',
@@ -814,7 +837,7 @@ INSERT INTO etl_job (
 -- 14. CURATE_KRX_ETF_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_KRX_ETF_DAILY', 'daily_close', 230, TRUE,
     'daily', 'krx_etf_daily',
@@ -830,7 +853,7 @@ INSERT INTO etl_job (
 -- 15. CURATE_KIS_ETF_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_KIS_ETF_DAILY', 'daily_close', 235, TRUE,
     'daily', 'kis_etf',
@@ -845,7 +868,7 @@ INSERT INTO etl_job (
 -- 16. CURATE_KIS_ETF_PDF_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_KIS_ETF_PDF_DAILY', 'daily_close', 240, TRUE,
     'daily', 'kis_etf_pdf',
@@ -860,7 +883,7 @@ INSERT INTO etl_job (
 -- 17. CURATE_AMC_ETF_PDF_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_AMC_ETF_PDF_DAILY', 'daily_close', 245, TRUE,
     'daily', 'amc_etf_pdf',
@@ -875,7 +898,7 @@ INSERT INTO etl_job (
 -- 18. CURATE_ACE_ETF_PDF_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_ACE_ETF_PDF_DAILY', 'daily_close', 250, TRUE,
     'daily', 'ace_etf_pdf',
@@ -891,7 +914,7 @@ INSERT INTO etl_job (
 -- 19. CURATE_PLUS_ETF_PDF_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_PLUS_ETF_PDF_DAILY', 'daily_close', 255, TRUE,
     'daily', 'plus_etf_pdf',
@@ -906,7 +929,7 @@ INSERT INTO etl_job (
 -- 20. CURATE_SOL_ETF_PDF_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_SOL_ETF_PDF_DAILY', 'daily_close', 260, TRUE,
     'daily', 'sol_etf_pdf',
@@ -921,7 +944,7 @@ INSERT INTO etl_job (
 -- 21. CURATE_KODEX_ETF_PDF_DAILY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'CURATE_KODEX_ETF_PDF_DAILY', 'daily_close', 265, TRUE,
     'daily', 'kodex_etf_pdf',
@@ -940,7 +963,7 @@ INSERT INTO etl_job (
 -- 22. COMPACT_KIS_FUTOPT_CHART_MONTHLY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'COMPACT_KIS_FUTOPT_CHART_MONTHLY', 'monthly_archive', 200, TRUE,
     'monthly', 'kis_futopt_chart',
@@ -956,7 +979,7 @@ INSERT INTO etl_job (
 -- 23. COMPACT_KIS_FUTOPT_PRICE_MONTHLY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'COMPACT_KIS_FUTOPT_PRICE_MONTHLY', 'monthly_archive', 210, TRUE,
     'monthly', 'kis_futopt_price',
@@ -972,7 +995,7 @@ INSERT INTO etl_job (
 -- 24. COMPACT_KIS_FUTOPT_DAILY_MONTHLY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'COMPACT_KIS_FUTOPT_DAILY_MONTHLY', 'monthly_archive', 220, TRUE,
     'monthly', 'kis_futopt_daily',
@@ -988,7 +1011,7 @@ INSERT INTO etl_job (
 -- 25. COMPACT_KRX_OPT_DAILY_MONTHLY
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'COMPACT_KRX_OPT_DAILY_MONTHLY', 'monthly_archive', 230, TRUE,
     'monthly', 'krx_opt_daily',
@@ -1008,7 +1031,7 @@ INSERT INTO etl_job (
 -- 26. MARK_KSD_BOND_NO_DETAIL (sp_ksd_no_detail_mark — daily_batch2 채권 수집 앞)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'MARK_KSD_BOND_NO_DETAIL', 'daily_batch2', 70, TRUE,
     'snapshot', 'ksd_bond_no_detail', ARRAY['oci'], '512MB', 2, 0,
@@ -1043,14 +1066,14 @@ INSERT INTO etl_job (
 ) ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
 -- 27. REFRESH_REF_KSD_BOND_INFO (daily_batch2 채권 수집 완료 후 누적 스냅샷 갱신)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'REFRESH_REF_KSD_BOND_INFO', 'daily_batch2', 200, TRUE,
     'snapshot', 'ksd_bond_info', ARRAY['oci'], '512MB', 2, 0,
@@ -1076,14 +1099,14 @@ INSERT INTO etl_job (
 ) ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
 -- 28. REFRESH_REF_ISIN_BOND_INFO (v2 병행 중 비활성화 — v3 단독 전환 시 is_active=TRUE)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'REFRESH_REF_ISIN_BOND_INFO', 'daily_batch2', 210, FALSE,
     'snapshot', 'isin_bond_info', ARRAY['oci'], '512MB', 2, 0,
@@ -1110,14 +1133,14 @@ INSERT INTO etl_job (
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     is_active = EXCLUDED.is_active,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
 -- 29. HARVEST_SRC_CODE (sp_src_code_sync — 내장 DuckDB 동적 컬럼 수확기)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
-    output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
+    output_layer, target_name, target_buckets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
     'HARVEST_SRC_CODE', 'daily_batch2', 250, TRUE,
     'snapshot', 'src_code', ARRAY['oci'], '512MB', 2, 0,
@@ -1126,6 +1149,6 @@ INSERT INTO etl_job (
 ) ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
-    targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
+    target_buckets = EXCLUDED.target_buckets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();

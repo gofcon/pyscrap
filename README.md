@@ -2,15 +2,17 @@
 
 설정 기반 한국 금융시장 데이터 수집·가공 파이프라인 (**Neon Serverless PostgreSQL + OCI/R2 Object Storage Parquet + DuckDB**).
 
-- **컨트롤 플레인 (Neon DB · 단일 `public` 스키마)**: `api_mst` (`spec_json = engine + ext`) · `api_mst_hist` · `api_job` · `etl_job` · `duckdb_view` · `job_log` · `host_policy` · 수기 테이블(`user_etf`, `mst_code`, `user_code_map`, `krx_index_mst`, `mst_index`, `meta_fuopt_info`)
-- **Scale-to-Zero 일일 배치**: 장전 `06:30` Neon 1회 Pull(`data/cache/config_snapshot.json`) → 하루 전체 배치 로컬 실행·로컬 NDJSON 원장 누적 → 야간 `23:45` Neon `job_log` 1회 벌크 Push
+- **컨트롤 플레인 (Neon DB · 단일 `public` 스키마)**: `api_mst` (`output_type`, `spec_json = engine + ext`) · `api_mst_hist` · `api_job` · `etl_job` · `duckdb_view` · `job_log` · `host_policy` · 수기 테이블(`public.user_%` 자동 탐색: `user_etf`, `user_code`, `user_code_map`, `user_krx_index`, `user_index`, `user_fuopt_info`)
+- **Scale-to-Zero 일일 배치**: 장전 `06:30` Neon 1회 Pull(`data/cache/config_snapshot.json`, 선택적으로 비공개 버킷 `v3/meta/config_snapshot.json` 발행 및 ETag 동기화) → 하루 전체 배치 로컬 실행·로컬 NDJSON 원장 누적 → 야간 `23:45` Neon `job_log` 1회 벌크 Push
 - **버킷 데이터 레이크 (`v3/` 접두사 · OCI 정본 + 선택적 Cloudflare R2 서빙)**:
   ```text
   v3/raw_clean/<target>/dt=YYYYMMDD/*.parquet                    # api_job 수집 원본 (30일 보관 후 purge-raw)
-  v3/snapshot/<target>.parquet                                   # etl_job(snapshot): 마스터 · 기준 · 집계 스냅샷
+  v3/snapshot/<target>.parquet                                   # etl_job(snapshot) · user_* 미러: 마스터 · 기준 · 집계 스냅샷
   v3/daily/<target>/ym=YYYYMM/dt=YYYYMMDD/YYYYMMDD.parquet       # etl_job(daily): 일별 병합 · 중복제거
   v3/monthly/<target>/ym=YYYYMM/YYYYMM.parquet                   # etl_job(monthly): 월별 정렬 아카이브
-  v3/binary/<group>/<filename>                                   # 다운로드 문서 (PDF/ZIP)
+  v3/mart/<target>.parquet                                       # etl_job(mart): 분석 · 통합 마트 (schedule_tag='manual' 권장)
+  v3/binary/<target>/<filename>                                  # 다운로드 문서 (PDF/ZIP, output_type='FILE')
+  v3/meta/config_snapshot.json                                   # 원격 VM ETag 동기화용 설정 스냅샷 (비공개 버킷 전용)
   ```
 
 상세 설계는 [docs/ARCHITECTURE-V3.md](docs/ARCHITECTURE-V3.md), `spec_json`·`params_json`·`etl_job` 필드별 명세는 [docs/TECHNICAL.md](docs/TECHNICAL.md)를 참고하세요.
@@ -55,10 +57,16 @@ pip install -e ".[migration]"
 ## 3. CLI 사용법 (`python3 -m app.cli`)
 
 ```bash
-# 1) 장전 설정 스냅샷 동기화 + 수기 테이블 v3/snapshot/ 미러링
-python3 -m app.cli sync-config --mirror-user-parquet
+# 1) 장전 설정 스냅샷 동기화 + user_* 자동 미러링 + 비공개 버킷 발행
+python3 -m app.cli sync-config --mirror-user-parquet [--publish-bucket]
 
-# 2) 단일 API 드라이런 (업로드·로그 없이 파싱/정제/계약 검증)
+# 1b) 원격 VM ETag 기반 설정 스냅샷 동기화 (Neon 접속 0회, 변경 시에만 다운로드)
+python3 -m app.cli sync-config --from-bucket [--force]
+
+# 1c) 버킷 자동 스캔 기반 DuckDB 뷰 동기화 (기본 드라이런)
+python3 -m app.cli sync-views [--apply-neon] [--write-sql scripts/sql/02_duckdb_views.sql]
+
+# 2) 단일 API 드라이런 (업로드·로그 없이 파싱/정제/검증 확인)
 python3 -m app.cli dry-run ACE_ETF_LIST --sample 3
 
 # 3) 단일 api_job 또는 etl_job 실행 (단일일 또는 평일 기간 백필)
@@ -127,11 +135,12 @@ app/
   core/                    # spec · batch_cache · neon_sync · session_store
   ingest/                  # http_fetcher · browser_runner · cleanse
   storage/                 # object_storage · parquet_sink · binary_sink
-  pipeline/                # executor · duckdb_runner · code_harvester · cleanup
+  pipeline/                # executor · duckdb_runner · code_harvester · view_sync · cleanup
 scripts/
   sql/                     # 01_neon_schema.sql · 02_duckdb_views.sql · 03_etl_jobs_seed.sql · 04_duckdb_views_seed.sql
   systemd/                 # pyscrap-v3-* 서비스/타이머 · run_v3.sh · install.sh · README.md
   migrate_v2_to_v3.py      # Oracle v2 -> Neon v3 일회성 이관 도구
+  migrate_v3_phase4.py     # Neon v3 Phase 4 스키마/spec_json/user_* 멱등 마이그레이션 도구
 docs/
   ARCHITECTURE-V3.md       # v3 설계 문서
   TECHNICAL.md             # v3 기술 문서 (spec_json / api_job / etl_job 필드 명세)

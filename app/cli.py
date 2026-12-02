@@ -2,7 +2,9 @@
 
 Usage::
 
-    python3 -m app.cli sync-config [--mirror-user-parquet]
+    python3 -m app.cli sync-config [--mirror-user-parquet] [--publish-bucket]
+    python3 -m app.cli sync-config --from-bucket [--force]
+    python3 -m app.cli sync-views [--apply-neon] [--write-sql PATH] [--bucket NAME]
     python3 -m app.cli dry-run <api_id> [--param K=V ...]
     python3 -m app.cli run-job <job_id> [--type api|etl] [--date YYYYMMDD | --from YYYYMMDD --to YYYYMMDD] [--limit N]
     python3 -m app.cli run-cycle <schedule_tag> [--date YYYYMMDD | --from YYYYMMDD --to YYYYMMDD]
@@ -18,11 +20,19 @@ import argparse
 import json
 import sys
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from app.core.batch_cache import DailyConfigSnapshot, LocalRunLedger
+from app.core.neon_sync import (
+    load_dotenv_into_env,
+    mirror_user_tables_to_parquet,
+    publish_snapshot_to_bucket,
+    pull_daily_snapshot,
+    pull_snapshot_from_bucket,
+)
 from app.pipeline.cleanup import purge_old_job_logs, purge_raw_clean, purge_verified_daily
 from app.pipeline.executor import dry_run_api, execute_job, execute_schedule_cycle, now_kst
-from app.core.neon_sync import load_dotenv_into_env, mirror_user_tables_to_parquet, pull_daily_snapshot
+from app.pipeline.view_sync import apply_views_to_neon, scan_bucket_views, write_dbeaver_views_sql
 
 
 def iter_target_dates(
@@ -72,11 +82,28 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -m app.cli", description="pyscrap v3 batch CLI")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    p_sync = sub.add_parser("sync-config", help="Pull daily snapshot from Neon DB (1 connection/day)")
+    p_sync = sub.add_parser("sync-config", help="Pull daily snapshot from Neon DB (1 connection/day) or private bucket")
     p_sync.add_argument("--mirror-user-parquet", action="store_true",
-                        help="Also upload manual user_* tables to v3/snapshot/*.parquet")
+                        help="Also upload auto-discovered user_* tables to v3/snapshot/*.parquet")
+    p_sync.add_argument("--publish-bucket", action="store_true",
+                        help="Also publish config_snapshot.json to private v3/meta/config_snapshot.json")
+    p_sync.add_argument("--from-bucket", action="store_true",
+                        help="Pull config_snapshot.json from private bucket using ETag check (0 Neon connections)")
+    p_sync.add_argument("--force", action="store_true",
+                        help="Force download when using --from-bucket even if ETag matches")
+    p_sync.add_argument("--bucket-target", default="oci",
+                        help="S3 target for --publish-bucket / --from-bucket (default: oci)")
 
-    p_dry = sub.add_parser("dry-run", help="Test 1 API fetch + cleanse + contract without uploading")
+    p_views = sub.add_parser("sync-views", help="Scan bucket v3/{snapshot,mart,daily,monthly}/ and sync DuckDB views")
+    p_views.add_argument("--target", default="oci", help="S3 target to scan (default: oci)")
+    p_views.add_argument("--apply-neon", action="store_true",
+                         help="Upsert discovered views into Neon duckdb_view (default: dry-run)")
+    p_views.add_argument("--write-sql", dest="write_sql", default=None,
+                         help="Optional output path for DBeaver SQL (e.g. scripts/sql/02_duckdb_views.sql)")
+    p_views.add_argument("--bucket", default="<BUCKET>",
+                         help="Bucket placeholder/name in --write-sql output (default: <BUCKET>)")
+
+    p_dry = sub.add_parser("dry-run", help="Test 1 API fetch + cleanse + validation without uploading")
     p_dry.add_argument("api_id")
     p_dry.add_argument("--param", action="append", help="Repeatable KEY=VALUE")
     p_dry.add_argument("--sample", type=int, default=3)
@@ -121,17 +148,49 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "sync-config":
+        if args.from_bucket:
+            snap, path, updated = pull_snapshot_from_bucket(
+                target=args.bucket_target,
+                force=args.force,
+            )
+            state = "downloaded" if updated else "up-to-date (ETag match)"
+            print(
+                f"bucket snapshot {state} -> {path} "
+                f"(api_mst={len(snap.apis)}, api_job={len(snap.api_jobs)}, "
+                f"etl_job={len(snap.etl_jobs)}, host_policy={len(snap.host_policies)}, "
+                f"duckdb_view={len(snap.duckdb_views)}, user_tables={len(snap.user_tables)})"
+            )
+            return 0
+
         snap, path = pull_daily_snapshot()
         print(
             f"synced snapshot -> {path} "
             f"(api_mst={len(snap.apis)}, api_job={len(snap.api_jobs)}, "
             f"etl_job={len(snap.etl_jobs)}, host_policy={len(snap.host_policies)}, "
-            f"duckdb_view={len(snap.duckdb_views)})"
+            f"duckdb_view={len(snap.duckdb_views)}, user_tables={len(snap.user_tables)})"
         )
         if args.mirror_user_parquet:
             uris = mirror_user_tables_to_parquet(snap)
             for tbl, u in uris.items():
                 print(f"  mirrored {tbl} -> {u}")
+        if args.publish_bucket:
+            uri, etag = publish_snapshot_to_bucket(path, target=args.bucket_target)
+            print(f"  published snapshot -> {uri} (etag={etag or 'n/a'})")
+        return 0
+
+    if args.cmd == "sync-views":
+        views = scan_bucket_views(target=args.target)
+        print(f"discovered {len(views)} view(s) from target={args.target}:")
+        for v in views:
+            print(f"  [{v.layer:<8}] {v.view_name:<30} ({v.file_count} file(s))")
+        if args.apply_neon:
+            upserted = apply_views_to_neon(views)
+            print(f"upserted {upserted} view(s) -> Neon duckdb_view")
+        if args.write_sql:
+            out_path = write_dbeaver_views_sql(views, Path(args.write_sql), bucket=args.bucket)
+            print(f"wrote DBeaver SQL -> {out_path}")
+        if not args.apply_neon and not args.write_sql:
+            print("dry-run only. Pass --apply-neon and/or --write-sql to apply.")
         return 0
 
     if args.cmd == "dry-run":
@@ -139,14 +198,21 @@ def main(argv: list[str] | None = None) -> int:
         res = dry_run_api(snap, args.api_id, _parse_kv(args.param), sample_limit=args.sample)
         print(
             f"{res.api_id}: raw={res.raw_count} cleaned={res.cleaned_count} "
-            f"contract={res.contract.action} (ok={res.contract.ok})"
+            f"validation={res.validation.action} (ok={res.validation.ok})"
         )
+        if len(res.outputs) > 1:
+            for item in res.outputs:
+                print(
+                    f"  output[{item['target_name']}] (selector={item['selector']}): "
+                    f"raw={item['raw_count']} cleaned={item['cleaned_count']} "
+                    f"validation={item['validation_action']} (ok={item['validation_ok']})"
+                )
         print(f"columns ({len(res.columns)}): {res.columns}")
-        if res.contract.violations:
-            print(f"violations: {res.contract.violations}")
+        if res.validation.violations:
+            print(f"violations: {res.validation.violations}")
         for idx, row in enumerate(res.sample_rows, 1):
             print(f"  [{idx}] {json.dumps(row, ensure_ascii=False, default=str)}")
-        return 0 if res.contract.ok else 1
+        return 0 if res.validation.ok else 1
 
     if args.cmd == "run-job":
         snap = DailyConfigSnapshot.load()

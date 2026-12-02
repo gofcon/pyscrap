@@ -30,8 +30,13 @@ from typing import Any
 import httpx
 
 from app.errors import ConfigError, MappingError, ParamError, SessionExpired, SourceRefused, classify
-from app.core.session_store import get_session_token, load_http_cookies, save_http_cookies
-from app.core.spec import ApiSpec, PagePagination
+from app.core.session_store import (
+    get_session_token,
+    load_http_cookies,
+    save_http_cookies,
+    save_session_tokens,
+)
+from app.core.spec import ApiSpec, OutputSpec, PagePagination
 
 _PLACEHOLDER_RE = re.compile(r"(?<!\w):(\w+)(?!\w)")
 _PAGE_MARKER_RE = re.compile(r"(?<!\w):PAGE(?!\w)")
@@ -261,14 +266,27 @@ def _extract_xml_records(root: ET.Element, selector: str) -> list[dict[str, Any]
     return out
 
 
-def parse_response(response: httpx.Response, spec: ApiSpec) -> list[dict[str, Any]]:
-    ext = spec.engine.extract
-    rtype = ext.response_type.lower()
-    parse_cfg = ext.parse or {}
+def _decode_response_text(response: httpx.Response, encoding: str | None) -> str:
+    if encoding:
+        return response.content.decode(encoding, errors="replace")
+    return response.text
+
+
+def parse_response_for_output(
+    response: httpx.Response,
+    spec: ApiSpec,
+    output: OutputSpec | None = None,
+) -> list[dict[str, Any]]:
+    """Extract records for one ``OutputSpec`` from an HTTP ``response``."""
+    resp_spec = spec.engine.response
+    rtype = resp_spec.response_type.lower()
+    parse_cfg = resp_spec.parse or {}
+    selector = output.selector if output is not None else "."
+    merge_fields = output.merge_fields if output is not None else {}
 
     if rtype == "html_table":
         from bs4 import BeautifulSoup
-        soup = BeautifulSoup(response.text, "html.parser")
+        soup = BeautifulSoup(_decode_response_text(response, resp_spec.encoding), "html.parser")
         tables = soup.find_all("table")
         if not tables:
             return []
@@ -280,8 +298,8 @@ def parse_response(response: httpx.Response, spec: ApiSpec) -> list[dict[str, An
         from bs4 import BeautifulSoup
         sel = parse_cfg.get("blocks")
         if not sel:
-            raise MappingError("parse.blocks is required for response_type='html_block'")
-        soup = BeautifulSoup(response.text, "html.parser")
+            raise MappingError("response.parse.blocks is required for response_type='html_block'")
+        soup = BeautifulSoup(_decode_response_text(response, resp_spec.encoding), "html.parser")
         label_sel = parse_cfg.get("label")
         out: list[dict[str, Any]] = []
         for idx, el in enumerate(soup.select(sel)):
@@ -310,7 +328,7 @@ def parse_response(response: httpx.Response, spec: ApiSpec) -> list[dict[str, An
         return _rows_to_records([r for r in cells if any(str(x).strip() for x in r)], parse_cfg)
 
     if rtype in ("zip_delimited", "delimited"):
-        encoding = parse_cfg.get("encoding", "utf-8")
+        encoding = resp_spec.encoding or parse_cfg.get("encoding", "utf-8")
         if rtype == "zip_delimited":
             with zipfile.ZipFile(io.BytesIO(response.content)) as zf:
                 names = zf.namelist()
@@ -325,18 +343,25 @@ def parse_response(response: httpx.Response, spec: ApiSpec) -> list[dict[str, An
         return _rows_to_records(rows, parse_cfg)
 
     content_type = response.headers.get("content-type", "")
-    is_xml = rtype == "xml" or (rtype == "auto" and ("xml" in content_type or response.text.lstrip().startswith("<")))
+    text_body = _decode_response_text(response, resp_spec.encoding)
+    is_xml = rtype == "xml" or (rtype == "auto" and ("xml" in content_type or text_body.lstrip().startswith("<")))
     if is_xml:
-        root = ET.fromstring(response.text)
-        return _extract_xml_records(root, ext.selector)
+        root = ET.fromstring(text_body)
+        return _extract_xml_records(root, selector)
 
-    data = response.json()
-    records = _extract_json_records(data, ext.selector)
-    if ext.merge_fields and records:
-        injected = {target: _extract_json_scalar(data, src) for src, target in ext.merge_fields.items()}
+    data = json.loads(text_body) if resp_spec.encoding else response.json()
+    records = _extract_json_records(data, selector)
+    if merge_fields and records:
+        injected = {target: _extract_json_scalar(data, src) for src, target in merge_fields.items()}
         for rec in records:
             rec.update(injected)
     return records
+
+
+def parse_response(response: httpx.Response, spec: ApiSpec) -> list[dict[str, Any]]:
+    """Extract records for the first configured output (or root ``'.'``)."""
+    first = spec.engine.outputs[0] if spec.engine.outputs else None
+    return parse_response_for_output(response, spec, first)
 
 
 def build_http_request(spec: ApiSpec, params: dict[str, Any]) -> dict[str, Any]:
@@ -395,34 +420,104 @@ def _load_cookies_for_spec(api_id: str, spec: ApiSpec) -> dict[str, str]:
     return {str(c["name"]): str(c["value"]) for c in cookies if c.get("name")}
 
 
+def _persist_env_from_response(
+    resp: httpx.Response,
+    spec: ApiSpec,
+    *,
+    strict: bool = False,
+    api_id: str = "",
+) -> list[str]:
+    """Extract ``response.persist_env`` values from ``resp`` and save to ``session_store``."""
+    persist_map = spec.engine.response.persist_env or {}
+    if not persist_map:
+        return []
+    token_updates: dict[str, Any] = {}
+    raw_json: Any = None
+    try:
+        raw_json = resp.json()
+    except Exception:
+        raw_json = None
+
+    if isinstance(raw_json, dict):
+        for field_path, env_key in persist_map.items():
+            val = _extract_json_scalar(raw_json, field_path)
+            if val is not None and not isinstance(val, (dict, list)):
+                token_updates[env_key] = val
+
+    if not token_updates:
+        recs = parse_response_for_output(resp, spec, None)
+        if recs:
+            for field_name, env_key in persist_map.items():
+                val = recs[0].get(field_name)
+                if val is not None:
+                    token_updates[env_key] = val
+
+    if not token_updates:
+        if strict:
+            raise SessionExpired(f"{api_id}: auth response missing persist_env fields {list(persist_map)}")
+        return []
+    written = save_session_tokens(token_updates)
+    return sorted(written.keys())
+
+
+def run_http_auth(
+    api_id: str,
+    spec: ApiSpec,
+    params: dict[str, Any] | None = None,
+    *,
+    host_policies: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Execute an HTTP ``output_type='AUTH'`` request (cookie login and/or ``persist_env`` OAuth token).
+
+    Never writes Parquet files to object storage. Returns summary metadata
+    (``cookie_path`` and/or ``persisted_tokens``).
+    """
+    kwargs = build_http_request(spec, params or {})
+    pace_host(kwargs["url"], host_policies=host_policies, api_min=spec.engine.pacing.min_interval_sec)
+    persisted_tokens: list[str] = []
+    cookie_path: Path | None = None
+
+    with httpx.Client(timeout=30.0, follow_redirects=True, verify=_ssl_context()) as client:
+        resp = client.request(**kwargs)
+        resp.raise_for_status()
+        expect = spec.engine.session.expect
+        if expect and expect not in resp.text:
+            raise SessionExpired(f"{api_id}: auth response did not match expect marker {expect!r}")
+
+        if spec.engine.response.persist_env:
+            persisted_tokens = _persist_env_from_response(resp, spec, strict=True, api_id=api_id)
+
+        if spec.engine.response.response_type.lower() == "session" or client.cookies.jar:
+            default_domain = httpx.URL(str(resp.url)).host or ""
+            serialized: list[dict[str, Any]] = []
+            for c in client.cookies.jar:
+                serialized.append({
+                    "name": c.name,
+                    "value": c.value or "",
+                    "domain": c.domain or default_domain,
+                    "path": c.path or "/",
+                    "secure": bool(c.secure),
+                    "httpOnly": False,
+                })
+            if serialized or spec.engine.response.response_type.lower() == "session":
+                cookie_path = save_http_cookies(http_state_key(api_id, spec), serialized)
+
+    return {
+        "cookie_path": str(cookie_path) if cookie_path else None,
+        "persisted_tokens": persisted_tokens,
+    }
+
+
 def run_http_session_login(
     api_id: str,
     spec: ApiSpec,
     params: dict[str, Any] | None = None,
     *,
     host_policies: dict[str, dict[str, Any]] | None = None,
-) -> Path:
-    """Execute an HTTP ``sink_type='SESSION'`` login request and save cookies."""
-    kwargs = build_http_request(spec, params or {})
-    pace_host(kwargs["url"], host_policies=host_policies, api_min=spec.engine.pacing.min_interval_sec)
-    with httpx.Client(timeout=30.0, follow_redirects=True, verify=_ssl_context()) as client:
-        resp = client.request(**kwargs)
-        resp.raise_for_status()
-        expect = spec.engine.session.expect
-        if expect and expect not in resp.text:
-            raise SessionExpired(f"{api_id}: login response did not match expect marker {expect!r}")
-        default_domain = httpx.URL(str(resp.url)).host or ""
-        serialized: list[dict[str, Any]] = []
-        for c in client.cookies.jar:
-            serialized.append({
-                "name": c.name,
-                "value": c.value or "",
-                "domain": c.domain or default_domain,
-                "path": c.path or "/",
-                "secure": bool(c.secure),
-                "httpOnly": False,
-            })
-    return save_http_cookies(http_state_key(api_id, spec), serialized)
+) -> Path | None:
+    """Backwards-compatible wrapper around :func:`run_http_auth`."""
+    res = run_http_auth(api_id, spec, params, host_policies=host_policies)
+    return Path(res["cookie_path"]) if res.get("cookie_path") else None
 
 
 def fetch_http_binary(
@@ -449,10 +544,11 @@ def fetch_once(
     params: dict[str, Any],
     *,
     host_policies: dict[str, dict[str, Any]] | None = None,
-    max_attempts: int = 3,
+    max_attempts: int | None = None,
 ) -> httpx.Response:
+    attempts = max_attempts or spec.engine.pacing.max_retries or 3
     last_exc: BaseException | None = None
-    for attempt in range(1, max_attempts + 1):
+    for attempt in range(1, attempts + 1):
         try:
             kwargs = build_http_request(spec, params)
             saved_cookies = _load_cookies_for_spec(api_id, spec)
@@ -466,7 +562,7 @@ def fetch_once(
         except Exception as exc:
             err = classify(exc)
             last_exc = err
-            if not err.retryable or attempt >= max_attempts:
+            if not err.retryable or attempt >= attempts:
                 raise err from exc
             time.sleep(min(10.0, float(2 ** (attempt - 1))))
     raise last_exc or ConfigError(f"{api_id}: fetch failed")
@@ -502,56 +598,31 @@ def _effective_pagination(spec: ApiSpec):
     return None
 
 
-def parse_response_for_selector(
-    response: httpx.Response,
-    spec: ApiSpec,
-    selector: str,
-) -> list[dict[str, Any]]:
-    """Extract records for one explicit JSON/XML selector from ``response``."""
-    ext = spec.engine.extract
-    rtype = ext.response_type.lower()
-    content_type = response.headers.get("content-type", "")
-    is_xml = rtype == "xml" or (rtype == "auto" and ("xml" in content_type or response.text.lstrip().startswith("<")))
-    if is_xml:
-        root = ET.fromstring(response.text)
-        return _extract_xml_records(root, selector)
-    data = response.json()
-    records = _extract_json_records(data, selector)
-    if ext.merge_fields and records:
-        injected = {target: _extract_json_scalar(data, src) for src, target in ext.merge_fields.items()}
-        for rec in records:
-            rec.update(injected)
-    return records
-
-
-def collect_http_bundle(
+def collect_http_outputs(
     api_id: str,
     spec: ApiSpec,
     params: dict[str, Any],
     *,
     host_policies: dict[str, dict[str, Any]] | None = None,
-) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    """Fetch (with optional pagination) primary records plus any ``extract.extra_selectors``.
+) -> dict[str, list[dict[str, Any]]]:
+    """Fetch (with optional pagination) records for every ``OutputSpec`` in ``spec.engine.outputs``.
 
-    Returns ``(primary_records, {extra_target_name: extra_records})``.
+    Returns ``{target_name: records}`` preserving the order of ``spec.engine.outputs``.
     """
+    outputs = spec.engine.outputs
+    if not outputs:
+        return {}
     work_params = dict(params)
-    extra_map = spec.engine.extract.extra_selectors or {}
-    extra_accum: dict[str, list[dict[str, Any]]] = {t: [] for t in extra_map.values()}
-    extra_seen: dict[str, dict[str, int]] = {t: {} for t in extra_map.values()}
-
-    def _capture_extras(resp: httpx.Response) -> None:
-        for sel, target in extra_map.items():
-            recs = parse_response_for_selector(resp, spec, sel)
-            if recs:
-                _merge_page_records(extra_accum[target], extra_seen[target], recs)
+    accum: dict[str, list[dict[str, Any]]] = {out.target_name: [] for out in outputs}
+    seen: dict[str, dict[str, int]] = {out.target_name: {} for out in outputs}
 
     pag = _effective_pagination(spec)
     if pag is None:
         resp = fetch_once(api_id, spec, work_params, host_policies=host_policies)
-        primary = parse_response(resp, spec)
-        _capture_extras(resp)
-        return primary, extra_accum
+        _persist_env_from_response(resp, spec, api_id=api_id)
+        for out in outputs:
+            accum[out.target_name] = parse_response_for_output(resp, spec, out)
+        return accum
 
     page_delay = spec.engine.pacing.page_delay_sec
     if page_delay is None:
@@ -560,25 +631,27 @@ def collect_http_bundle(
     if pag.mode == "page":
         work_params[pag.param] = pag.start
 
-    accumulated: list[dict[str, Any]] = []
-    seen: dict[str, int] = {}
+    primary_out = outputs[0]
     previous: list[dict[str, Any]] | None = None
     cursor_field = pag.from_path.split(".")[-1] if pag.mode == "cursor" else None
 
     for _ in range(1, pag.max_pages + 1):
         resp = fetch_once(api_id, spec, work_params, host_policies=host_policies)
-        page_recs = parse_response(resp, spec)
-        if not page_recs or page_recs == previous:
+        primary_recs = parse_response_for_output(resp, spec, primary_out)
+        if not primary_recs or primary_recs == previous:
             break
-        _merge_page_records(accumulated, seen, page_recs, cursor_field)
-        _capture_extras(resp)
-        previous = page_recs
+        _merge_page_records(accum[primary_out.target_name], seen[primary_out.target_name], primary_recs, cursor_field)
+        for out in outputs[1:]:
+            extra_recs = parse_response_for_output(resp, spec, out)
+            if extra_recs:
+                _merge_page_records(accum[out.target_name], seen[out.target_name], extra_recs)
+        previous = primary_recs
 
         # Advance continuation cursor/page/token
         if pag.mode == "page":
             work_params[pag.param] = int(work_params.get(pag.param, pag.start)) + 1
         elif pag.mode == "cursor":
-            if pag.min_records is not None and len(page_recs) < pag.min_records:
+            if pag.min_records is not None and len(primary_recs) < pag.min_records:
                 break
             try:
                 body = resp.json()
@@ -616,7 +689,7 @@ def collect_http_bundle(
         if page_delay > 0:
             time.sleep(page_delay)
 
-    return accumulated, extra_accum
+    return accum
 
 
 def collect_http_records(
@@ -626,6 +699,8 @@ def collect_http_records(
     *,
     host_policies: dict[str, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Fetch (with optional pagination) and parse primary raw records for one HTTP ``ApiSpec``."""
-    primary, _ = collect_http_bundle(api_id, spec, params, host_policies=host_policies)
-    return primary
+    """Fetch (with optional pagination) and parse records for the first output of one HTTP ``ApiSpec``."""
+    outputs = collect_http_outputs(api_id, spec, params, host_policies=host_policies)
+    if not outputs:
+        return []
+    return next(iter(outputs.values()))

@@ -251,7 +251,7 @@ def run_duckdb_job(
     uploaded = upload_file_to_targets(
         out_path,
         object_key,
-        targets=spec.targets,
+        targets=spec.target_buckets,
         delete_local=delete_local,
         skip_unconfigured=skip_unconfigured_targets,
     )

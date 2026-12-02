@@ -85,17 +85,36 @@ SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/stock_index_his.parquet');
 CREATE OR REPLACE VIEW v_k2i_atm AS
 SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/v_k2i_atm.parquet');
 
+CREATE OR REPLACE VIEW mst_code AS
+SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/mst_code.parquet');
+
 CREATE OR REPLACE VIEW user_etf AS
 SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/user_etf.parquet');
 
+-- user_code / user_code_map 은 Neon 에 1행 이상 입력 + sync-config 미러링 후 실행
+-- CREATE OR REPLACE VIEW user_code AS
+-- SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/user_code.parquet');
+--
+-- CREATE OR REPLACE VIEW user_code_map AS
+-- SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/user_code_map.parquet');
+
+CREATE OR REPLACE VIEW user_krx_index AS
+SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/user_krx_index.parquet');
+
+CREATE OR REPLACE VIEW user_index AS
+SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/user_index.parquet');
+
+CREATE OR REPLACE VIEW user_fuopt_info AS
+SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/user_fuopt_info.parquet');
+
 CREATE OR REPLACE VIEW krx_index_mst AS
-SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/krx_index_mst.parquet');
+SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/user_krx_index.parquet');
 
 CREATE OR REPLACE VIEW mst_index AS
-SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/mst_index.parquet');
+SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/user_index.parquet');
 
 CREATE OR REPLACE VIEW meta_fuopt_info AS
-SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/meta_fuopt_info.parquet');
+SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/user_fuopt_info.parquet');
 
 CREATE OR REPLACE VIEW ksd_bond_no_detail AS
 SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/ksd_bond_no_detail.parquet');
@@ -106,13 +125,13 @@ SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/src_code.parquet');
 CREATE OR REPLACE VIEW krx_isin_srch AS
 SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/krx_isin_srch.parquet');
 
--- 아래 3개는 최초 ETL/수집 파일이 OCI 에 1건 이상 적재된 뒤 실행
--- CREATE OR REPLACE VIEW ksd_bond_info AS
--- SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/ksd_bond_info.parquet');
---
--- CREATE OR REPLACE VIEW isin_bond_info AS
--- SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/isin_bond_info.parquet');
---
+CREATE OR REPLACE VIEW ksd_bond_info AS
+SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/ksd_bond_info.parquet');
+
+CREATE OR REPLACE VIEW isin_bond_info AS
+SELECT * FROM read_parquet('s3://<BUCKET>/v3/snapshot/isin_bond_info.parquet');
+
+-- 아래 1개는 raw_clean 최초 적재 후 실행
 -- CREATE OR REPLACE VIEW ksd_kacd_code AS
 -- SELECT * FROM read_parquet('s3://<BUCKET>/v3/raw_clean/ksd_kacd_code/**/*.parquet', union_by_name = true);
 
