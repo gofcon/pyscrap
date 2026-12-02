@@ -1068,7 +1068,7 @@ INSERT INTO etl_job (
         WHERE isin IS NOT NULL
         QUALIFY ROW_NUMBER() OVER (
             PARTITION BY isin
-            ORDER BY target_date DESC NULLS LAST
+            ORDER BY CAST(target_date AS VARCHAR) DESC NULLS LAST
         ) = 1
         ORDER BY isin
     $$,
@@ -1100,10 +1100,10 @@ INSERT INTO etl_job (
         FROM merged
         WHERE isin IS NOT NULL
         QUALIFY ROW_NUMBER() OVER (
-            PARTITION BY isin
-            ORDER BY target_date DESC NULLS LAST
+            PARTITION BY isin, COALESCE(TRY_CAST(block_index AS BIGINT), -1)
+            ORDER BY CAST(target_date AS VARCHAR) DESC NULLS LAST
         ) = 1
-        ORDER BY isin
+        ORDER BY isin, block_index
     $$,
     '기존 v3/snapshot/isin_bond_info 와 v3/raw_clean/isin_bond_info 를 병합해 ISIN 채권 누적 스냅샷 갱신 (읽기/쓰기 분리)'
 ) ON CONFLICT (job_id) DO UPDATE SET
