@@ -1080,12 +1080,12 @@ INSERT INTO etl_job (
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
     sql_text = EXCLUDED.sql_text, note = EXCLUDED.note, updated_at = now();
 
--- 28. REFRESH_REF_ISIN_BOND_INFO (daily_batch2 채권 수집 완료 후 누적 스냅샷 갱신)
+-- 28. REFRESH_REF_ISIN_BOND_INFO (v2 병행 중 비활성화 — v3 단독 전환 시 is_active=TRUE)
 INSERT INTO etl_job (
     job_id, schedule_tag, run_order, is_active,
     output_layer, target_name, targets, memory_limit, threads, min_rows, sql_text, note
 ) VALUES (
-    'REFRESH_REF_ISIN_BOND_INFO', 'daily_batch2', 210, TRUE,
+    'REFRESH_REF_ISIN_BOND_INFO', 'daily_batch2', 210, FALSE,
     'snapshot', 'isin_bond_info', ARRAY['oci'], '512MB', 2, 0,
     $$
         WITH merged AS (
@@ -1105,9 +1105,10 @@ INSERT INTO etl_job (
         ) = 1
         ORDER BY isin, block_index
     $$,
-    '기존 v3/snapshot/isin_bond_info 와 v3/raw_clean/isin_bond_info 를 병합해 ISIN 채권 누적 스냅샷 갱신 (읽기/쓰기 분리)'
+    '기존 v3/snapshot/isin_bond_info 와 v3/raw_clean/isin_bond_info 를 병합해 ISIN 채권 누적 스냅샷 갱신 (v2 병행 중 비활성화)'
 ) ON CONFLICT (job_id) DO UPDATE SET
     schedule_tag = EXCLUDED.schedule_tag, run_order = EXCLUDED.run_order,
+    is_active = EXCLUDED.is_active,
     output_layer = EXCLUDED.output_layer, target_name = EXCLUDED.target_name,
     targets = EXCLUDED.targets, memory_limit = EXCLUDED.memory_limit,
     threads = EXCLUDED.threads, min_rows = EXCLUDED.min_rows,
