@@ -157,6 +157,46 @@ host_policy      호스트별 속도·쿨다운 정책   도메인 접미사별 
      - 차단 접두사: `ORACLE_`, `OCI_`, `S3_`, `NEON_`, `PG`, `POSTGRES_`, `AWS_`, `ADMIN_`
      - 차단 이름: `DATABASE_URL`, `SECRET_KEY`, `PATH`, `HOME`, `USER`
 
+#### 예시: `payload_type='data'` / `'json'`의 키 병합 (`{**payload_json, **params}`)
+
+`payload_type`이 `'json'` 또는 `'data'`이면 값 안의 `:KEY` 문자열을 치환하지 않고, `payload_json` 딕셔너리 위에 `api_job` 파라미터를 **키 이름으로 덮어쓰기·추가 병합**한다 (`app/ingest/http_fetcher.py`의 `build_http_request`).
+
+```json
+// 1) api_mst.spec_json.engine.request (고정 필드 + 기본값)
+"request": {
+  "method": "POST",
+  "url": "https://data.krx.co.kr/comm/bldAttendant/getJsonData.cmd",
+  "payload_type": "data",
+  "payload_json": {
+    "bld": "dbms/MDC/STAT/standard/MDCSTAT05001",
+    "locale": "ko_KR",
+    "trdDd": "20260101"
+  }
+}
+
+// 2) api_job.params_json 전개 결과 (실행 시점 1건)
+{
+  "trdDd": "20261202",
+  "isuCd": "KR7069500007"
+}
+
+// 3) 실제 HTTP POST form-data 전송 본문 ({**payload_json, **params})
+{
+  "bld": "dbms/MDC/STAT/standard/MDCSTAT05001",  // payload_json 유지
+  "locale": "ko_KR",                             // payload_json 유지
+  "trdDd": "20261202",                           // 같은 키 -> params 값으로 덮어쓰기
+  "isuCd": "KR7069500007"                        // 없던 키 -> 그대로 추가
+}
+```
+
+- **흔한 실수 (주의)**: 아래처럼 `payload_json` 값에 `:DATE`를 적어 두고 `params_json` 키 이름을 `DATE`로 주면, `:DATE`가 치환되지 않고 `{"trdDd": ":DATE", "DATE": "20261202"}`가 그대로 전송된다.
+  ```json
+  // ❌ 잘못된 설정
+  "payload_json": { "trdDd": ":DATE" }   // ":DATE" 문자열은 치환되지 않음!
+  // ✅ 올바른 설정: api_job.params_json 의 키 이름 자체를 "trdDd" 로 맞춘다.
+  ```
+- 단, `payload_json` 문자열 값의 **`${VAR}`**(예: `"appkey": "${KIS_APP_KEY}"`)는 정상 치환된다.
+
 ---
 
 ### 2.4 `engine.extract` — 응답 파싱·다중 출력·토큰 저장
