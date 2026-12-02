@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from app.core.batch_cache import DailyConfigSnapshot, _DEFAULT_CACHE_DIR
+from app.config.batch_cache import DailyConfigSnapshot, _DEFAULT_CACHE_DIR
 from app.storage.object_storage import build_v3_key, get_client, get_target_config
 
 _SAFE_TABLE_RE = re.compile(r"^user_[a-z0-9_]+$")
@@ -144,7 +144,7 @@ def mirror_user_tables_to_parquet(
     skip_unconfigured_targets: bool = True,
 ) -> dict[str, dict[str, str]]:
     """Publish manual ``user_*`` tables from snapshot to ``v3/snapshot/<table_name>.parquet``."""
-    from app.storage.parquet_sink import publish_parquet_batch
+    from app.storage.parquet_writer import publish_parquet_batch
 
     buckets = targets if targets is not None else target_buckets
     published: dict[str, dict[str, str]] = {}

@@ -33,8 +33,8 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from app.core.neon_sync import load_dotenv_into_env
-from app.core.spec import ApiSpec
+from app.config.neon_sync import load_dotenv_into_env
+from app.config.spec import ApiSpec
 
 _TABLE_RENAMES: tuple[tuple[str, str], ...] = (
     ("mst_code", "user_code"),

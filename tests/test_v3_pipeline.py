@@ -17,10 +17,10 @@ from app.storage.object_storage import (
     upload_bytes_to_targets,
     v3_prefix,
 )
-from app.core.batch_cache import DailyConfigSnapshot, LocalRunLedger, RunLedgerEntry
+from app.config.batch_cache import DailyConfigSnapshot, LocalRunLedger, RunLedgerEntry
 from app.ingest.cleanse import apply_cleanse, evaluate_contract
 from app.pipeline.duckdb_runner import build_duckdb_config
-from app.core.spec import ApiSpec, CleanseSpec, ContractSpec, DuckDBJobSpec, export_spec_json_schema
+from app.config.spec import ApiSpec, CleanseSpec, ContractSpec, DuckDBJobSpec, export_spec_json_schema
 
 
 class TestObjectStorageV3(unittest.TestCase):
@@ -489,7 +489,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
 
     def test_parquet_writer_falls_back_to_duckdb_on_mixed_types(self):
         import duckdb
-        from app.storage.parquet_sink import write_records_to_parquet
+        from app.storage.parquet_writer import write_records_to_parquet
 
         rows = [
             {"code": "A", "val": 100, "meta": {"tag": None}},
@@ -508,7 +508,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
 
     def test_execute_api_job_records_output_uris_and_uses_target_date(self):
         from app.pipeline.executor import execute_api_job
-        from app.storage.parquet_sink import ParquetWriteResult
+        from app.storage.parquet_writer import ParquetWriteResult
 
         snap = DailyConfigSnapshot(
             generated_at="2026-11-27T06:30:00+09:00",
@@ -590,7 +590,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
     def test_execute_schedule_cycle_orders_api_job_before_etl_job(self):
         from app.pipeline.duckdb_runner import DuckDBJobResult
         from app.pipeline.executor import execute_schedule_cycle
-        from app.storage.parquet_sink import ParquetWriteResult
+        from app.storage.parquet_writer import ParquetWriteResult
 
         snap = DailyConfigSnapshot(
             generated_at="2026-11-27T06:30:00+09:00",
@@ -837,8 +837,8 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
         import httpx
         from app.pipeline.executor import execute_api_job
         from app.ingest.http_fetcher import resolve_secret_placeholders
-        from app.storage.parquet_sink import ParquetWriteResult
-        from app.core.session_store import get_session_token, save_session_tokens
+        from app.storage.parquet_writer import ParquetWriteResult
+        from app.config.session_store import get_session_token, save_session_tokens
 
         with tempfile.TemporaryDirectory() as td:
             store = Path(td) / "session_store.json"
@@ -947,10 +947,10 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
             convert_axis_sql_to_duckdb("SELECT * FROM mst_fuopt WHERE mat_date >= TRUNC(CAST(SYSTIMESTAMP AT TIME ZONE 'Asia/Seoul' AS DATE))"),
         )
 
-    def test_binary_sink_unzip_and_zip_slip_guard(self):
+    def test_file_writer_unzip_and_zip_slip_guard(self):
         import io
         import zipfile
-        from app.storage.binary_sink import publish_binary_payload
+        from app.storage.file_writer import publish_binary_payload
         from app.pipeline.executor import execute_api_job
 
         buf = io.BytesIO()
@@ -965,7 +965,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
             uploaded.append((key, len(data)))
             return {"oci": f"s3://bkt/{key}"}
 
-        with mock.patch("app.storage.binary_sink.upload_bytes_to_targets", side_effect=_fake_upload):
+        with mock.patch("app.storage.file_writer.upload_bytes_to_targets", side_effect=_fake_upload):
             recs, last_uris = publish_binary_payload(
                 zip_bytes,
                 target_name="dart_docs",
@@ -1014,7 +1014,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             ledger = LocalRunLedger("20261127", base_dir=Path(td))
             with mock.patch("app.pipeline.executor.fetch_http_binary", return_value=("2026112700001.zip", zip_bytes)), \
-                 mock.patch("app.storage.binary_sink.upload_bytes_to_targets", side_effect=_fake_upload):
+                 mock.patch("app.storage.file_writer.upload_bytes_to_targets", side_effect=_fake_upload):
                 res = execute_api_job(snap, "DART_DOC_JOB", target_date="20261127", ledger=ledger)
             self.assertEqual(res["rows"], 2)
             entries = ledger.read_all()
@@ -1025,8 +1025,8 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
     def test_session_login_auto_retry_and_browser_dispatch(self):
         from app.errors import SessionExpired
         from app.pipeline.executor import execute_api_job
-        from app.storage.parquet_sink import ParquetWriteResult
-        from app.core.session_store import clear_session_state, load_http_cookies, save_http_cookies
+        from app.storage.parquet_writer import ParquetWriteResult
+        from app.config.session_store import clear_session_state, load_http_cookies, save_http_cookies
 
         # 1. Cookie store roundtrip
         with tempfile.TemporaryDirectory() as td:
@@ -1138,7 +1138,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
 
     def test_declarative_duckdb_views_dependency_fallback_and_literal_guard(self):
         import duckdb
-        from app.core.spec import DuckDBViewSpec
+        from app.config.spec import DuckDBViewSpec
         from app.pipeline.duckdb_runner import register_duckdb_views, run_duckdb_job
 
         # Spec validation rejects invalid view names
@@ -1238,7 +1238,7 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
         from app.ingest.http_fetcher import cooldown_for_host
         from app.pipeline.duckdb_runner import DuckDBJobResult
         from app.pipeline.executor import execute_schedule_cycle
-        from app.storage.parquet_sink import ParquetWriteResult
+        from app.storage.parquet_writer import ParquetWriteResult
 
         # 1) cooldown_for_host longest-suffix matching + env fallback
         policies = {
@@ -1469,10 +1469,10 @@ class TestHttpFetcherAndExecutor(unittest.TestCase):
 class TestPhase4Upgrades(unittest.TestCase):
     def test_auth_oauth_persist_env_zero_parquet_and_auto_refresh(self):
         import httpx
-        from app.core.session_store import get_session_token, save_session_tokens
+        from app.config.session_store import get_session_token, save_session_tokens
         from app.errors import SessionExpired
         from app.pipeline.executor import execute_api_job
-        from app.storage.parquet_sink import ParquetWriteResult
+        from app.storage.parquet_writer import ParquetWriteResult
 
         snap = DailyConfigSnapshot(
             generated_at="2026-12-03T00:00:00+09:00",
@@ -1652,7 +1652,7 @@ class TestPhase4Upgrades(unittest.TestCase):
 
     def test_mart_layer_etag_bucket_snapshot_and_phase4_migrator(self):
         import io
-        from app.core.neon_sync import publish_snapshot_to_bucket, pull_snapshot_from_bucket
+        from app.config.neon_sync import publish_snapshot_to_bucket, pull_snapshot_from_bucket
         from app.storage.object_storage import resolve_etl_object_key
         from scripts.migrate_v3_phase4 import resolve_new_output_type, transform_spec_json_v4
 
@@ -1674,8 +1674,8 @@ class TestPhase4Upgrades(unittest.TestCase):
             }
             fake_cfg = mock.MagicMock(bucket="oci-bkt")
 
-            with mock.patch("app.core.neon_sync.get_target_config", return_value=fake_cfg), \
-                 mock.patch("app.core.neon_sync.get_client", return_value=fake_client):
+            with mock.patch("app.config.neon_sync.get_target_config", return_value=fake_cfg), \
+                 mock.patch("app.config.neon_sync.get_client", return_value=fake_client):
                 uri, etag = publish_snapshot_to_bucket(local)
                 self.assertEqual(uri, "s3://oci-bkt/v3/meta/config_snapshot.json")
                 self.assertEqual(etag, "etag-v1")

@@ -30,13 +30,13 @@ from typing import Any
 import httpx
 
 from app.errors import ConfigError, MappingError, ParamError, SessionExpired, SourceRefused, classify
-from app.core.session_store import (
+from app.config.session_store import (
     get_session_token,
     load_http_cookies,
     save_http_cookies,
     save_session_tokens,
 )
-from app.core.spec import ApiSpec, OutputSpec, PagePagination
+from app.config.spec import ApiSpec, OutputSpec, PagePagination
 
 _PLACEHOLDER_RE = re.compile(r"(?<!\w):(\w+)(?!\w)")
 _PAGE_MARKER_RE = re.compile(r"(?<!\w):PAGE(?!\w)")

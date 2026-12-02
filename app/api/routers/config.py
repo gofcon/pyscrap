@@ -18,7 +18,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 from pydantic import ValidationError
 
 from app.api.deps import NeonConnDep
-from app.core.spec import ApiSpec, DuckDBViewSpec, EtlJobSpec, ScrapeJobSpec, export_spec_json_schema
+from app.config.spec import ApiSpec, DuckDBViewSpec, EtlJobSpec, ScrapeJobSpec, export_spec_json_schema
 
 router = APIRouter()
 

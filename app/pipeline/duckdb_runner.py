@@ -20,7 +20,7 @@ from app.storage.object_storage import (
     resolve_etl_object_key,
     upload_file_to_targets,
 )
-from app.core.spec import DuckDBJobSpec
+from app.config.spec import DuckDBJobSpec
 
 _DEFAULT_DUCKDB_TMP = Path(os.environ.get("V3_DUCKDB_TMP_DIR", "data/tmp/duckdb"))
 

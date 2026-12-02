@@ -1,4 +1,4 @@
-"""Pure-function mechanical cleansing and pre-sink data contract checks.
+"""Pure-function mechanical cleansing and pre-upload data validation checks.
 
 Replaces per-vendor ORM mixins (``VendorRecordBase``, ``MdcRecordBase``,
 ``EtfPdfDateMixin``) with composable, config-driven filters so adding a new
@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Literal
 
-from app.core.spec import CleanseSpec, ValidationSpec
+from app.config.spec import CleanseSpec, ValidationSpec
 
 _NUMERIC_COMMA_RE = re.compile(r"^-?[\d,]+(?:\.\d+)?$")
 _NON_DIGIT_RE = re.compile(r"\D")

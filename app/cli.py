@@ -22,8 +22,8 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-from app.core.batch_cache import DailyConfigSnapshot, LocalRunLedger
-from app.core.neon_sync import (
+from app.config.batch_cache import DailyConfigSnapshot, LocalRunLedger
+from app.config.neon_sync import (
     load_dotenv_into_env,
     mirror_user_tables_to_parquet,
     publish_snapshot_to_bucket,

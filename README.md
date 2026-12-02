@@ -132,9 +132,9 @@ app/
   errors.py                # 예외 분류 & URL 시크릿 마스킹
   certs/                   # 추가 CA 인증서 (.pem)
   api/                     # FastAPI (main.py, deps.py, routers/*)
-  core/                    # spec · batch_cache · neon_sync · session_store
+  config/                  # spec · batch_cache · neon_sync · session_store
   ingest/                  # http_fetcher · browser_runner · cleanse
-  storage/                 # object_storage · parquet_sink · binary_sink
+  storage/                 # object_storage · parquet_writer · file_writer
   pipeline/                # executor · duckdb_runner · code_harvester · view_sync · cleanup
 scripts/
   sql/                     # 01_neon_schema.sql · 02_duckdb_views.sql · 03_etl_jobs_seed.sql · 04_duckdb_views_seed.sql

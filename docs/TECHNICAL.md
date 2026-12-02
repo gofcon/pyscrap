@@ -88,7 +88,7 @@ user_*           수기 보정 테이블 (6개+)     public.user_% 자동 탐색
 
 ### 2.2 `spec_json` 최상위 구조 (`engine` + `ext`)
 
-`spec_json`은 정확히 두 개의 최상위 키만 허용한다 (`app/core/spec.py`의 `ApiSpec`).
+`spec_json`은 정확히 두 개의 최상위 키만 허용한다 (`app/config/spec.py`의 `ApiSpec`).
 `engine` 내부는 **단일 입력·실행 블록(`request`, `pagination`, `session`, `pacing`, `response`, `execution`)**과 **0..N개 산출물 배열(`outputs[]`)**로 명확히 분리된다.
 
 ```json
